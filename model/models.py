@@ -84,7 +84,7 @@ class Critic(nn.Module):
         else:
             # Initialize classical model otherwise
             self.is_quantum = False
-            self._init_classical_model(**kwargs)
+            self._init_classical_model(*args, **kwargs)
 
     def _init_classical_model(
         self,
