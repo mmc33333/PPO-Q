@@ -16,15 +16,29 @@ from torchquantum.functional import func_name_dict
 from torchquantum.plugin.qiskit.qiskit_plugin import tq2qiskit
 
 from quark import Task
-from model.utils import INIT_METHOD, orthogonal_init, gen_task, calculate_all_Z_expectations
-
+from model.utils import (
+    INIT_METHOD,
+    orthogonal_init,
+    gen_task,
+    calculate_all_Z_expectations,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class DiscreteActor(nn.Module):
-    def __init__(self, n_wires: int, n_blocks: int, input_dim: int, output_dim: int, ini_method, is_critic=False,
-                 use_quafu=False, use_quafu_simulator=True, quantum_device='Dongling') -> None:
+    def __init__(
+        self,
+        n_wires: int,
+        n_blocks: int,
+        input_dim: int,
+        output_dim: int,
+        ini_method,
+        is_critic=False,
+        use_quafu=False,
+        use_quafu_simulator=True,
+        quantum_device="Dongling",
+    ) -> None:
         super().__init__()
         if ini_method[0] != "NOT":
             self.pre_encoding_net = nn.Linear(input_dim, n_wires)
@@ -34,9 +48,15 @@ class DiscreteActor(nn.Module):
                 n_wires = input_dim
             self.pre_encoding_net = nn.Identity()
 
-        self.pqc_layer = PQCLayer(n_wires=n_wires, n_blocks=n_blocks, use_quafu=use_quafu, use_quafu_simulator=use_quafu_simulator, quantum_device=quantum_device)
+        self.pqc_layer = PQCLayer(
+            n_wires=n_wires,
+            n_blocks=n_blocks,
+            use_quafu=use_quafu,
+            use_quafu_simulator=use_quafu_simulator,
+            quantum_device=quantum_device,
+        )
         self.post_processing_net = nn.Linear(n_wires, output_dim)
-        if 'O' == ini_method[-1]:
+        if "O" == ini_method[-1]:
             INIT_METHOD[ini_method[-1]](self.post_processing_net, 0.01)
         else:
             INIT_METHOD[ini_method[-1]](self.post_processing_net)
@@ -59,18 +79,27 @@ class Critic(nn.Module):
 
         if len(kwargs) > 4:
             # Initialize quantum model if more than 4 arguments are passed
+            self.is_quantum = True
             self._init_quantum_model(**kwargs)
         else:
             # Initialize classical model otherwise
+            self.is_quantum = False
             self._init_classical_model(**kwargs)
 
-    def _init_classical_model(self, state_dim: int, hidden_dims: [int], activation: nn.Module = None,
-                              use_orthogonal_init: bool = True) -> None:
+    def _init_classical_model(
+        self,
+        state_dim: int,
+        hidden_dims: [int],
+        activation: nn.Module = None,
+        use_orthogonal_init: bool = True,
+    ) -> None:
         if activation is None:
             activation = nn.ReLU
 
         self.net = nn.Sequential()
-        for in_features, out_features in zip([state_dim, *hidden_dims], hidden_dims + [1]):
+        for in_features, out_features in zip(
+            [state_dim, *hidden_dims], hidden_dims + [1]
+        ):
             self.net.append(nn.Linear(in_features, out_features, bias=True))
             if out_features != 1:
                 self.net.append(activation())
@@ -84,9 +113,18 @@ class Critic(nn.Module):
 
         self.is_critic = True
 
-    def _init_quantum_model(self, n_wires: int, n_blocks: int, input_dim: int, output_dim: int, ini_method,
-                            is_critic=True, use_quafu=False, use_quafu_simulator=True,
-                            quantum_device='Dongling') -> None:
+    def _init_quantum_model(
+        self,
+        n_wires: int,
+        n_blocks: int,
+        input_dim: int,
+        output_dim: int,
+        ini_method,
+        is_critic=True,
+        use_quafu=False,
+        use_quafu_simulator=True,
+        quantum_device="Dongling",
+    ) -> None:
         if ini_method[0] != "NOT":
             self.pre_encoding_net = nn.Linear(input_dim, n_wires)
             INIT_METHOD[ini_method[0]](self.pre_encoding_net)
@@ -100,10 +138,10 @@ class Critic(nn.Module):
             n_blocks=n_blocks,
             use_quafu=use_quafu,
             use_quafu_simulator=use_quafu_simulator,
-            quantum_device=quantum_device
+            quantum_device=quantum_device,
         )
         self.post_processing_net = nn.Linear(n_wires, output_dim)
-        if 'O' == ini_method[-1]:
+        if "O" == ini_method[-1]:
             INIT_METHOD[ini_method[-1]](self.post_processing_net, 0.01)
         else:
             INIT_METHOD[ini_method[-1]](self.post_processing_net)
@@ -112,6 +150,8 @@ class Critic(nn.Module):
         self.softmax_layer = nn.Softmax(dim=1)
 
     def forward(self, x):
+        if not self.is_quantum:
+            return self.net(x)
         x = self.pre_encoding_net(x)
         x = self.pqc_layer(x)
         x = self.post_processing_net(x)
@@ -121,7 +161,9 @@ class Critic(nn.Module):
 
 
 class ContinuousActor(nn.Module):
-    def __init__(self, n_wires: int, n_blocks: int, input_dim: int, output_dim: int, ini_method) -> None:
+    def __init__(
+        self, n_wires: int, n_blocks: int, input_dim: int, output_dim: int, ini_method
+    ) -> None:
         super().__init__()
 
         if ini_method[0] != "NOT":
@@ -135,7 +177,7 @@ class ContinuousActor(nn.Module):
         self.pqc_layer = PQCLayer(n_wires=n_wires, n_blocks=n_blocks)
         self.alpha_layer = nn.Linear(n_wires, output_dim)
         self.beta_layer = nn.Linear(n_wires, output_dim)
-        if 'O' == ini_method[-1]:
+        if "O" == ini_method[-1]:
             INIT_METHOD[ini_method[-1]](self.alpha_layer, 0.01)
             INIT_METHOD[ini_method[-1]](self.beta_layer, 0.01)
         else:
@@ -157,12 +199,23 @@ class ContinuousActor(nn.Module):
 
 
 class OP12All(tq.QuantumModule):
-    def __init__(self, n_wires: int, has_params=False, trainable=False, init_params=None, op_fun=None):
+    def __init__(
+        self,
+        n_wires: int,
+        has_params=False,
+        trainable=False,
+        init_params=None,
+        op_fun=None,
+    ):
         super().__init__()
         self.n_wires = n_wires
         self.ops_all = tq.QuantumModuleList()
         for k in range(n_wires):
-            self.ops_all.append(op_fun(has_params=has_params, trainable=trainable, init_params=init_params))
+            self.ops_all.append(
+                op_fun(
+                    has_params=has_params, trainable=trainable, init_params=init_params
+                )
+            )
 
     @tq.static_support
     def forward(self, q_device):
@@ -171,27 +224,42 @@ class OP12All(tq.QuantumModule):
 
 
 class RX2All(OP12All):
-    def __init__(self, n_wires: int, has_params=False, trainable=False, init_params=None):
+    def __init__(
+        self, n_wires: int, has_params=False, trainable=False, init_params=None
+    ):
         super().__init__(n_wires, has_params, trainable, init_params, tq.RX)
 
 
 class RY2All(OP12All):
-    def __init__(self, n_wires: int, has_params=False, trainable=False, init_params=None):
+    def __init__(
+        self, n_wires: int, has_params=False, trainable=False, init_params=None
+    ):
         super().__init__(n_wires, has_params, trainable, init_params, tq.RY)
 
 
 class RZ2All(OP12All):
-    def __init__(self, n_wires: int, has_params=False, trainable=False, init_params=None):
+    def __init__(
+        self, n_wires: int, has_params=False, trainable=False, init_params=None
+    ):
         super().__init__(n_wires, has_params, trainable, init_params, tq.RZ)
 
 
 class H2All(OP12All):
-    def __init__(self, n_wires: int, has_params=False, trainable=False, init_params=None):
+    def __init__(
+        self, n_wires: int, has_params=False, trainable=False, init_params=None
+    ):
         super().__init__(n_wires, has_params, trainable, init_params, tq.Hadamard)
 
 
 class CZ2All(tq.QuantumModule):
-    def __init__(self, n_wires: int, has_params=False, trainable=False, circular=False, init_params=None):
+    def __init__(
+        self,
+        n_wires: int,
+        has_params=False,
+        trainable=False,
+        circular=False,
+        init_params=None,
+    ):
         super().__init__()
         self.n_wires = n_wires
         self.circular = circular
@@ -201,7 +269,11 @@ class CZ2All(tq.QuantumModule):
         else:
             n_ops = n_wires - 1
         for k in range(n_ops):
-            self.ops_all.append(tq.CZ(has_params=has_params, trainable=trainable, init_params=init_params))
+            self.ops_all.append(
+                tq.CZ(
+                    has_params=has_params, trainable=trainable, init_params=init_params
+                )
+            )
 
     @tq.static_support
     def forward(self, q_device):
@@ -211,7 +283,14 @@ class CZ2All(tq.QuantumModule):
 
 
 class CN2All(tq.QuantumModule):
-    def __init__(self, n_wires: int, has_params=False, trainable=False, circular=False, init_params=None):
+    def __init__(
+        self,
+        n_wires: int,
+        has_params=False,
+        trainable=False,
+        circular=False,
+        init_params=None,
+    ):
         super().__init__()
         self.n_wires = n_wires
         self.circular = circular
@@ -221,7 +300,11 @@ class CN2All(tq.QuantumModule):
         else:
             n_ops = n_wires - 1
         for k in range(n_ops):
-            self.ops_all.append(tq.CNOT(has_params=has_params, trainable=trainable, init_params=init_params))
+            self.ops_all.append(
+                tq.CNOT(
+                    has_params=has_params, trainable=trainable, init_params=init_params
+                )
+            )
 
     @tq.static_support
     def forward(self, q_device):
@@ -235,8 +318,18 @@ class RzRyVariationalLayer(tq.QuantumModule):
         super().__init__()
         self.n_wires = n_wires
         self.with_entangle = with_entangle
-        self.rz_layer = RZ2All(n_wires=self.n_wires, has_params=True, trainable=True, init_params=torch.pi * torch.rand(1))
-        self.ry_layer = RY2All(n_wires=self.n_wires, has_params=True, trainable=True, init_params=torch.pi * torch.rand(1))
+        self.rz_layer = RZ2All(
+            n_wires=self.n_wires,
+            has_params=True,
+            trainable=True,
+            init_params=torch.pi * torch.rand(1),
+        )
+        self.ry_layer = RY2All(
+            n_wires=self.n_wires,
+            has_params=True,
+            trainable=True,
+            init_params=torch.pi * torch.rand(1),
+        )
         if n_wires == 2:
             circular = False
         else:
@@ -255,9 +348,24 @@ class RxRyRzVariationalLayer(tq.QuantumModule):
         super().__init__()
         self.n_wires = n_wires
         self.with_entangle = with_entangle
-        self.rx_layer = RX2All(n_wires=self.n_wires, has_params=True, trainable=True, init_params=torch.pi * torch.rand(1))
-        self.ry_layer = RY2All(n_wires=self.n_wires, has_params=True, trainable=True, init_params=torch.pi * torch.rand(1))
-        self.rz_layer = RZ2All(n_wires=self.n_wires, has_params=True, trainable=True, init_params=torch.pi * torch.rand(1))
+        self.rx_layer = RX2All(
+            n_wires=self.n_wires,
+            has_params=True,
+            trainable=True,
+            init_params=torch.pi * torch.rand(1),
+        )
+        self.ry_layer = RY2All(
+            n_wires=self.n_wires,
+            has_params=True,
+            trainable=True,
+            init_params=torch.pi * torch.rand(1),
+        )
+        self.rz_layer = RZ2All(
+            n_wires=self.n_wires,
+            has_params=True,
+            trainable=True,
+            init_params=torch.pi * torch.rand(1),
+        )
         if n_wires == 2:
             circular = False
         else:
@@ -273,7 +381,14 @@ class RxRyRzVariationalLayer(tq.QuantumModule):
 
 
 class PQCLayer(tq.QuantumModule):
-    def __init__(self, n_wires: int, n_blocks: int, use_quafu=False, use_quafu_simulator=True, quantum_device='Dongling') -> None:
+    def __init__(
+        self,
+        n_wires: int,
+        n_blocks: int,
+        use_quafu=False,
+        use_quafu_simulator=True,
+        quantum_device="Dongling",
+    ) -> None:
         super().__init__()
         self.n_wires = n_wires
         self.n_blocks = n_blocks
@@ -285,7 +400,9 @@ class PQCLayer(tq.QuantumModule):
         for _ in range(self.n_blocks):
             self.vqc_blocks.append(RzRyVariationalLayer(n_wires=self.n_wires))
             self.dqc_blocks.append(RyRzScaleEncoder(n_wires=self.n_wires))
-        self.vqc_blocks.append(RzRyVariationalLayer(n_wires=self.n_wires, with_entangle=False))
+        self.vqc_blocks.append(
+            RzRyVariationalLayer(n_wires=self.n_wires, with_entangle=False)
+        )
         self.measure = tq.MeasureAll(tq.PauliZ)
         self.quantum_device = quantum_device
         self.ALL_COUNT = 0
@@ -326,52 +443,61 @@ class PQCLayer(tq.QuantumModule):
     def _forward_quafu(self, x):
         try:
             import yaml
-            with open('config.yaml', 'r') as f:
+
+            with open("config.yaml", "r") as f:
                 config = yaml.safe_load(f)
-            if 'key' in config:
-                user_key = config['key']
+            if "key" in config:
+                user_key = config["key"]
             else:
-                raise ValueError("The 'key' field is missing in the 'config.yaml' configuration file.")
+                raise ValueError(
+                    "The 'key' field is missing in the 'config.yaml' configuration file."
+                )
         except FileNotFoundError:
-            raise FileNotFoundError("The configuration file 'config.yaml' does not exist.")
+            raise FileNotFoundError(
+                "The configuration file 'config.yaml' does not exist."
+            )
 
         tmgr = Task(user_key)
         circs = self.to_qiskit_circuit(x)
         qasm_str_list = [dumps(circuit) for circuit in circs]
-        task_list = [gen_task(qasm_str, device=self.quantum_device) for qasm_str in qasm_str_list]
+        task_list = [
+            gen_task(qasm_str, device=self.quantum_device) for qasm_str in qasm_str_list
+        ]
 
         logger.info(f"{self.quantum_device} is calculating {len(task_list)} tasks")
         self.ALL_COUNT += len(task_list)
         logger.info(f"Total calculation of {self.ALL_COUNT} tasks")
 
-        with open('./task_id.txt', 'w') as f:
-            f.write(f'qasm_str_list: {qasm_str_list}\n')
-            f.write(f'tid_list: {task_list}\n')
+        with open("./task_id.txt", "w") as f:
+            f.write(f"qasm_str_list: {qasm_str_list}\n")
+            f.write(f"tid_list: {task_list}\n")
 
         res_list = []
         for idx, task in enumerate(task_list):
-            logger.info(f'Task {idx + 1} starts calculating')
+            logger.info(f"Task {idx + 1} starts calculating")
             tid = tmgr.run(task, repeat=1)
             res = {}
-            while res.get('status', 0) != 'Finished':
+            while res.get("status", 0) != "Finished":
                 res = tmgr.result(tid)
                 if not isinstance(res, dict):
                     res = {}
-                logger.info(f'Task {idx + 1} is still calculating')
+                logger.info(f"Task {idx + 1} is still calculating")
                 sleep(3)
             res_list.append(res)
-            logger.info(f'Task {idx + 1} calculation completed')
+            logger.info(f"Task {idx + 1} calculation completed")
 
-        res = np.array([calculate_all_Z_expectations(res['count']) for res in res_list])
+        res = np.array([calculate_all_Z_expectations(res["count"]) for res in res_list])
         res = torch.tensor(res, dtype=torch.float).to(x.device)
         have_grad = self._forward(x)
         delta = have_grad.detach() - res
-        assert not delta.requires_grad, "The difference participates in gradient propagation!"
+        assert (
+            not delta.requires_grad
+        ), "The difference participates in gradient propagation!"
         return have_grad + delta
 
 
 class ScaleEncoder(tq.Encoder, metaclass=ABCMeta):
-    def __init__(self, n_wires: int, route='rx') -> None:
+    def __init__(self, n_wires: int, route="rx") -> None:
         super().__init__()
         self.route = route
         self.n_wires = n_wires
@@ -397,13 +523,13 @@ class ScaleEncoder(tq.Encoder, metaclass=ABCMeta):
 
     def _gen_func_list(self):
         func_list = [
-            {'input_idx': [i], 'func': self.route, 'wires': [i]}
+            {"input_idx": [i], "func": self.route, "wires": [i]}
             for i in range(self.n_wires)
         ]
         return func_list
 
     def _get_scaled_input(self, x):
-        return torch.tanh(torch.einsum('j, ij -> ij', self.n_lamda, x))
+        return torch.tanh(torch.einsum("j, ij -> ij", self.n_lamda, x))
 
     def to_qiskit(self, x):
         # assuming the x is in batch mode
@@ -439,8 +565,8 @@ class RyRzScaleEncoder(tq.Encoder):
     def __init__(self, n_wires: int) -> None:
         super().__init__()
         self.n_wires = n_wires
-        self.encoder1 = ScaleEncoder(n_wires, 'ry')
-        self.encoder2 = ScaleEncoder(n_wires, 'rz')
+        self.encoder1 = ScaleEncoder(n_wires, "ry")
+        self.encoder2 = ScaleEncoder(n_wires, "rz")
 
     def forward(self, q_dev: tq.QuantumDevice, x) -> None:
         self.encoder1(q_dev, x)
@@ -451,4 +577,3 @@ class RyRzScaleEncoder(tq.Encoder):
         circ_list2 = self.encoder2.to_qiskit(x)
 
         return [c1.compose(c2) for c1, c2 in zip(circ_list1, circ_list2)]
-
