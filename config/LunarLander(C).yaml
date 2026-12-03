@@ -12,7 +12,7 @@ entropy_coef: 0.01
 num_envs: 16
 normalize_state: False
 normalize_reward: False
-is_continuous: False
+is_continuous: True
 clip_decay: False
 lr_decay: False
 ini_method: 4  
