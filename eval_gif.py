@@ -2,6 +2,8 @@ import argparse
 import ast
 import os
 import numpy as np
+if not hasattr(np, "float_"):
+    np.float_ = np.float64
 import torch
 import gymnasium as gym
 from PIL import Image
@@ -89,7 +91,13 @@ def main():
         ep_ret = 0.0
         step = 0
         done = False
+        use_sample = (ep >= max(1, args_cli.episodes // 2))
         while not done:
+            if getattr(env.unwrapped, "last_u", None) is not None:
+                try:
+                    env.unwrapped.last_u = float(np.asarray(env.unwrapped.last_u).reshape(-1)[0])
+                except Exception:
+                    pass
             frame = env.render()
             if frame is not None and (step % args_cli.stride == 0) and len(frames) < args_cli.max_frames:
                 frames.append(Image.fromarray(frame))
@@ -101,13 +109,18 @@ def main():
 
             with torch.no_grad():
                 if args.is_continuous:
-                    alpha, beta = actor(s_t)
-                    # Deterministic mean of Beta(alpha, beta)
-                    a_unit = (alpha / (alpha + beta)).cpu().numpy()[0]
+                    if use_sample:
+                        a_unit = actor.get_dist(s_t).sample().cpu().numpy()[0]
+                    else:
+                        alpha, beta = actor(s_t)
+                        a_unit = (alpha / (alpha + beta)).cpu().numpy()[0]
                     action = env.action_space.low + a_unit * (env.action_space.high - env.action_space.low)
                 else:
                     probs = actor(s_t)
-                    action = int(torch.argmax(probs, dim=-1).item())
+                    if use_sample:
+                        action = int(torch.distributions.Categorical(probs=probs).sample().item())
+                    else:
+                        action = int(torch.argmax(probs, dim=-1).item())
 
             obs, reward, terminated, truncated, _ = env.step(action)
             ep_ret += float(reward)
