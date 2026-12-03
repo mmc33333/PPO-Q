@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+.venv_win/
+.vscode/
+runs/
+weights/
+bench_results/
+gifs/
+*.egg-info/

@@ -281,10 +281,16 @@ def trainer(args):
     torch.save(agent.critic.state_dict(), f"./weights/env_{args.env_name}_{timestamp}/PPO_critic.pt")
 
     if args.normalize_state:
-        mean = envs.obs_rms.mean
-        variance = envs.obs_rms.var
-        with open(f'./weights/env_{args.env_name}_{timestamp}/PPO_norm_stats.txt', 'w') as f:
-            f.write(f'Mean: {mean.tolist()}\n')
-            f.write(f'Variance: {variance.tolist()}\n')
+        obs_rms = getattr(envs, 'obs_rms', None)
+        cur = envs
+        while obs_rms is None and hasattr(cur, 'env'):
+            cur = cur.env
+            obs_rms = getattr(cur, 'obs_rms', None)
+        if obs_rms is not None:
+            mean = obs_rms.mean
+            variance = obs_rms.var
+            with open(f'./weights/env_{args.env_name}_{timestamp}/PPO_norm_stats.txt', 'w') as f:
+                f.write(f'Mean: {mean.tolist()}\n')
+                f.write(f'Variance: {variance.tolist()}\n')
 
     envs.close()
