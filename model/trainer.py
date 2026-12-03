@@ -13,7 +13,7 @@ import logging
 from model.models import DiscreteActor, Critic, ContinuousActor
 from model.utils import gen_seeds, make_env
 
-DEVICE = 'cuda'
+DEVICE = os.environ.get('PPOQ_DEVICE', 'cuda' if torch.cuda.is_available() else 'cpu')
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -101,11 +101,14 @@ def trainer(args):
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    if DEVICE.startswith('cuda') and torch.cuda.is_available():
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
     del env
 
+    dev_desc = torch.cuda.get_device_name(0) if (DEVICE.startswith('cuda') and torch.cuda.is_available()) else DEVICE
+    logger.info(f"Device: {DEVICE} ({dev_desc})")
     logger.info(f"Environment: {args.env_name}")
     logger.info(f"State dimension: {args.state_dim}")
     logger.info(f"Action dimension: {args.action_dim}")
@@ -135,10 +138,14 @@ def trainer(args):
     all_step = int(args.max_train_steps // args.batch_size)
 
     total_steps = 0
+    t_start = time.time()
     for tran_step in tqdm(range(all_step)):
 
         b_s = torch.zeros((batch_step, args.num_envs) + envs.single_observation_space.shape).to(DEVICE)
-        b_a = torch.zeros((batch_step, args.num_envs) + envs.single_action_space.shape).long().to(DEVICE)
+        if args.is_continuous:
+            b_a = torch.zeros((batch_step, args.num_envs) + envs.single_action_space.shape, dtype=torch.float).to(DEVICE)
+        else:
+            b_a = torch.zeros((batch_step, args.num_envs) + envs.single_action_space.shape).long().to(DEVICE)
         b_a_log_prob = torch.zeros((batch_step, args.num_envs)).to(DEVICE)
         b_r = torch.zeros((batch_step, args.num_envs)).to(DEVICE)
         b_vs = torch.zeros((batch_step, args.num_envs)).to(DEVICE)
@@ -174,8 +181,11 @@ def trainer(args):
                     _, _, final_v = agent.interact_with_env(final_observation[idx])
                     r[idx] += agent.gamma * final_v.item()
 
-            b_s[step] = torch.tensor(s).to(DEVICE)
-            b_a[step] = torch.tensor(a).long().to(DEVICE)
+            b_s[step] = torch.tensor(s, dtype=torch.float).to(DEVICE)
+            if args.is_continuous:
+                b_a[step] = torch.tensor(a, dtype=torch.float).to(DEVICE)
+            else:
+                b_a[step] = torch.tensor(a).long().to(DEVICE)
             b_a_log_prob[step] = torch.tensor(a_log_prob).to(DEVICE)
             b_r[step] = torch.tensor(r).to(DEVICE)
             b_vs[step] = v.reshape(-1)
@@ -245,6 +255,23 @@ def trainer(args):
         if args.clip_decay:
             agent.epsilon = args.epsilon * (1 - tran_step / all_step)
 
+    elapsed = time.time() - t_start
+    writer.close()
+
+    if evaluate_rewards:
+        last_n = evaluate_rewards[-20:]
+        logger.info(
+            f"Training finished | device={dev_desc} | steps={total_steps} | "
+            f"time={elapsed:.2f}s | speed={total_steps / max(elapsed, 1e-6):.1f} steps/s | "
+            f"episodes={len(evaluate_rewards)} | last20_avg_return={np.mean(last_n):.2f} | "
+            f"max_return={np.max(evaluate_rewards):.2f}"
+        )
+    else:
+        logger.info(
+            f"Training finished | device={dev_desc} | steps={total_steps} | "
+            f"time={elapsed:.2f}s | speed={total_steps / max(elapsed, 1e-6):.1f} steps/s"
+        )
+
     folder_path = f'./weights/env_{args.env_name}_{timestamp}/'
 
     if not os.path.exists(folder_path):
@@ -259,3 +286,5 @@ def trainer(args):
         with open(f'./weights/env_{args.env_name}_{timestamp}/PPO_norm_stats.txt', 'w') as f:
             f.write(f'Mean: {mean.tolist()}\n')
             f.write(f'Variance: {variance.tolist()}\n')
+
+    envs.close()

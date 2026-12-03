@@ -29,7 +29,10 @@ from torchquantum.functional import func_name_dict
 from typing import Iterable
 from torchquantum.macro import C_DTYPE
 from abc import ABCMeta
-from qiskit import QuantumCircuit
+try:
+    from qiskit import QuantumCircuit
+except ImportError:
+    QuantumCircuit = None
 
 
 class Encoder(tq.QuantumModule):

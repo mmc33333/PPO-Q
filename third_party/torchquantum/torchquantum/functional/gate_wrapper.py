@@ -15,6 +15,28 @@ else:
     QuantumDevice = None
 
 
+def _complex_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Complex batched matmul via real bmm for backends lacking cublasCgemmStridedBatched (e.g. PPU HGGC)."""
+    if a.is_complex() or b.is_complex():
+        ar, ai = a.real.contiguous(), a.imag.contiguous()
+        br, bi = b.real.contiguous(), b.imag.contiguous()
+        real = torch.bmm(ar, br) - torch.bmm(ai, bi)
+        imag = torch.bmm(ar, bi) + torch.bmm(ai, br)
+        return torch.complex(real, imag)
+    return a.bmm(b)
+
+
+def _complex_einsum(eq: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Complex einsum via real einsum for backends lacking cublasCgemmStridedBatched (e.g. PPU HGGC)."""
+    if a.is_complex() or b.is_complex():
+        ar, ai = a.real, a.imag
+        br, bi = b.real, b.imag
+        real = torch.einsum(eq, ar, br) - torch.einsum(eq, ai, bi)
+        imag = torch.einsum(eq, ar, bi) + torch.einsum(eq, ai, br)
+        return torch.complex(real, imag)
+    return torch.einsum(eq, a, b)
+
+
 def apply_unitary_einsum(state, mat, wires):
     """Apply the unitary to the statevector using torch.einsum method.
 
@@ -88,7 +110,7 @@ def apply_unitary_einsum(state, mat, wires):
         f"{new_indices}{affected_indices}," f"{state_indices}->{new_state_indices}"
     )
 
-    new_state = torch.einsum(einsum_indices, mat, state)
+    new_state = _complex_einsum(einsum_indices, mat, state)
 
     return new_state
 
@@ -128,12 +150,12 @@ def apply_unitary_bmm(state, mat, wires):
 
     if len(mat.shape) > 2:
         # both matrix and state are in batch mode
-        new_state = mat.bmm(permuted)
+        new_state = _complex_bmm(mat, permuted)
     else:
         # matrix no batch, state in batch mode
         bsz = permuted.shape[0]
         expand_shape = [bsz] + list(mat.shape)
-        new_state = mat.expand(expand_shape).bmm(permuted)
+        new_state = _complex_bmm(mat.expand(expand_shape), permuted)
 
     new_state = new_state.view(original_shape).permute(permute_back)
 
@@ -214,7 +236,7 @@ def apply_unitary_density_einsum(density, mat, wires):
     )
     print("einsum_indices", einsum_indices)
 
-    new_density = torch.einsum(einsum_indices, mat, density)
+    new_density = _complex_einsum(einsum_indices, mat, density)
 
     """
     Compute U \rho U^\dagger
@@ -257,7 +279,7 @@ def apply_unitary_density_einsum(density, mat, wires):
     )
     print("einsum_indices", einsum_indices)
 
-    new_density = torch.einsum(einsum_indices, density, matdag)
+    new_density = _complex_einsum(einsum_indices, density, matdag)
 
     return new_density
 
@@ -288,12 +310,12 @@ def apply_unitary_density_bmm(density, mat, wires):
 
     if len(mat.shape) > 2:
         # both matrix and state are in batch mode
-        new_density = mat.bmm(permuted)
+        new_density = _complex_bmm(mat, permuted)
     else:
         # matrix no batch, state in batch mode
         bsz = permuted.shape[0]
         expand_shape = [bsz] + list(mat.shape)
-        new_density = mat.expand(expand_shape).bmm(permuted)
+        new_density = _complex_bmm(mat.expand(expand_shape), permuted)
     new_density = new_density.view(original_shape).permute(permute_back)
     """
     Compute \rho U^\dagger 
@@ -311,12 +333,12 @@ def apply_unitary_density_bmm(density, mat, wires):
 
     if len(matdag.shape) > 2:
         # both matrix and state are in batch mode
-        new_density = permuted_dag.bmm(matdag)
+        new_density = _complex_bmm(permuted_dag, matdag)
     else:
         # matrix no batch, state in batch mode
         bsz = permuted_dag.shape[0]
         expand_shape = [bsz] + list(matdag.shape)
-        new_density = permuted_dag.bmm(matdag.expand(expand_shape))
+        new_density = _complex_bmm(permuted_dag, matdag.expand(expand_shape))
     new_density = new_density.view(original_shape).permute(permute_back_dag)
     return new_density
 

@@ -37,18 +37,27 @@ from .encoding import *
 from .util import *
 from .noise_model import *
 from .algorithm import *
-from .dataset import *
-from .pulse import *
+try:
+    from .dataset import *
+except ImportError:
+    pass
+try:
+    from .pulse import *
+except ImportError:
+    pass
 
 # here we check whether the Qiskit parameterization bug is fixed, if not, a
 # warning message will be printed
-import qiskit
-import os
+try:
+    import qiskit
+    import os
 
-path = os.path.abspath(qiskit.__file__)
-# print(path)
-# path for aer provider
-path_provider = path.replace("__init__.py", "providers/aer/backends/aerbackend.py")
+    path = os.path.abspath(qiskit.__file__)
+    # print(path)
+    # path for aer provider
+    path_provider = path.replace("__init__.py", "providers/aer/backends/aerbackend.py")
+except ImportError:
+    pass
 # print(path_provider)
 
 # with open(path_provider, 'r') as fid:

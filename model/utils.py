@@ -69,7 +69,7 @@ def make_env(args, seed, is_continuous=False):
         def thunk():
             env = gym.make(args.env_name)
             if args.env_name == 'MountainCar-v0':
-                env = gym.wrappers.TransformReward(env, lambda r: r + height(env.state[0]))
+                env = gym.wrappers.TransformReward(env, lambda r: r + height(env.unwrapped.state[0]))
             env = gym.wrappers.RecordEpisodeStatistics(env)
             env.action_space.seed(seed)
             return env

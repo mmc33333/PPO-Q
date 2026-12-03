@@ -30,8 +30,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from opt_einsum import contract
-from qiskit_ibm_runtime import QiskitRuntimeService
-from qiskit.exceptions import QiskitError
+try:
+    from qiskit_ibm_runtime import QiskitRuntimeService
+    from qiskit.exceptions import QiskitError
+except ImportError:
+    QiskitRuntimeService = None
+    QiskitError = Exception
 # from qiskit.providers.aer.noise.device.parameters import gate_error_values
 from torchpack.utils.config import Config
 from torchpack.utils.logging import logger

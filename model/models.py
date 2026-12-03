@@ -8,14 +8,24 @@ import logging
 from time import sleep
 from abc import ABCMeta
 
-from qiskit import QuantumCircuit
-from qiskit.qasm2 import dumps
+try:
+    from qiskit import QuantumCircuit
+    from qiskit.qasm2 import dumps
+except ImportError:
+    QuantumCircuit = None
+    dumps = None
 
 import torchquantum as tq
 from torchquantum.functional import func_name_dict
-from torchquantum.plugin.qiskit.qiskit_plugin import tq2qiskit
+try:
+    from torchquantum.plugin.qiskit.qiskit_plugin import tq2qiskit
+except ImportError:
+    tq2qiskit = None
 
-from quark import Task
+try:
+    from quark import Task
+except ImportError:
+    Task = None
 from model.utils import (
     INIT_METHOD,
     orthogonal_init,
