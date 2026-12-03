@@ -2,6 +2,8 @@ import argparse
 
 import torch
 import numpy as np
+if not hasattr(np, "float_"):
+    np.float_ = np.float64
 import gymnasium as gym
 
 def orthogonal_init(layer, gain=np.sqrt(2), bias_const=0.0):
