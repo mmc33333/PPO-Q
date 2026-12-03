@@ -2,10 +2,12 @@ import argparse
 import copy
 import json
 import os
+import sys
 import torch
 import torchquantum as tq
-import torchquantum.functional.gate_wrapper as gw
 from model.models import PQCLayer
+
+gw = sys.modules["torchquantum.functional.gate_wrapper"]
 
 
 def run_layer(layer, x, use_native_complex=False):

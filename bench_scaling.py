@@ -1,10 +1,13 @@
 import argparse
 import json
 import os
+import sys
 import time
 import torch
-import torchquantum.functional.gate_wrapper as gw
+import torchquantum as tq
 from model.models import PQCLayer
+
+gw = sys.modules["torchquantum.functional.gate_wrapper"]
 
 
 def sync(device):
@@ -92,18 +95,31 @@ def main():
                     f"{ms_per_iter:8.2f} ms/iter | {samples_per_sec:8.1f} samples/s | peak_mem={peak_mem_mb:7.1f} MB",
                     flush=True,
                 )
+                if args.out:
+                    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+                    with open(args.out, "w") as f:
+                        json.dump(results, f, indent=2)
                 del layer, x, out
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
-            except RuntimeError as e:
+            except Exception as e:
                 status = "OOM" if "out of memory" in str(e).lower() else f"ERR:{type(e).__name__}"
                 results.append({
                     "device": dev_name, "mode": args.mode, "n_wires": n_wires,
                     "batch_size": bsz, "status": status, "error": str(e)[:200],
                 })
                 print(f"[SCALE] dev={dev_name} ({args.mode}) | wires={n_wires:2d} | bsz={bsz:3d} | {status}", flush=True)
+                if args.out:
+                    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+                    with open(args.out, "w") as f:
+                        json.dump(results, f, indent=2)
                 if device.type == "cuda":
-                    torch.cuda.empty_cache()
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                if status == "OOM":
+                    break
 
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
