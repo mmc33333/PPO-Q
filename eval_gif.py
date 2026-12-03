@@ -9,7 +9,7 @@ import gymnasium as gym
 from PIL import Image
 
 from model.models import DiscreteActor, ContinuousActor
-from model.utils import setup_training, get_config_path
+from model.utils import setup_training, get_config_path, _patch_box2d_numpy2
 
 
 def load_norm_stats(stats_path):
@@ -52,6 +52,7 @@ def main():
     mean, var = load_norm_stats(stats_path)
 
     if args.is_continuous and args.env_name == "LunarLander-v2":
+        _patch_box2d_numpy2()
         env = gym.make("LunarLander-v2", continuous=True, render_mode="rgb_array")
     else:
         env = gym.make(args.env_name, render_mode="rgb_array")

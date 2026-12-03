@@ -56,10 +56,41 @@ def height(xs):
     return np.sin(3 * xs) * 0.45 + 0.55
 
 
+def _patch_box2d_numpy2():
+    """Work around Gymnasium 0.29 + NumPy 2.x (NEP 50) passing np.float32 to Box2D SWIG."""
+    try:
+        import Box2D
+        if not getattr(Box2D.b2Body, "_ppoq_np2_patched", False):
+            orig_impulse = Box2D.b2Body.ApplyLinearImpulse
+
+            def _safe_apply_linear_impulse(self, impulse, point, wake):
+                if isinstance(impulse, (tuple, list)):
+                    impulse = (float(impulse[0]), float(impulse[1]))
+                if isinstance(point, (tuple, list)):
+                    point = (float(point[0]), float(point[1]))
+                return orig_impulse(self, impulse, point, wake)
+
+            Box2D.b2Body.ApplyLinearImpulse = _safe_apply_linear_impulse
+            Box2D.b2Body._ppoq_np2_patched = True
+
+        from gymnasium.envs.box2d import lunar_lander as _ll
+        if not getattr(_ll.LunarLander, "_ppoq_np2_patched", False):
+            orig_create = _ll.LunarLander._create_particle
+
+            def _safe_create_particle(self, mass, x, y, ttl):
+                return orig_create(self, float(mass), float(x), float(y), float(ttl))
+
+            _ll.LunarLander._create_particle = _safe_create_particle
+            _ll.LunarLander._ppoq_np2_patched = True
+    except Exception:
+        pass
+
+
 def make_env(args, seed, is_continuous=False):
     if is_continuous:
         def thunk():
             if args.env_name == "LunarLander-v2":
+                _patch_box2d_numpy2()
                 env = gym.make("LunarLander-v2", continuous=True)
             else:
                 env = gym.make(args.env_name)
