@@ -1,3 +1,4 @@
+import os
 import random
 
 import torch
@@ -14,6 +15,8 @@ from torchquantum.functional import mat_dict
 import torchquantum.operator as op
 from copy import deepcopy
 import matplotlib.pyplot as plt
+
+from .triton_measure import can_use_triton_expval_all_z, triton_expval_all_z
 
 __all__ = [
     "find_observable_groups",
@@ -279,16 +282,35 @@ def expval_joint_analytical(
     )
 
 
+def _should_use_triton_expval_all_z(qdev, wires, observables):
+    return (
+        os.environ.get("TQ_COMPLEX_BACKEND", "auto").strip().lower() in ("auto", "triton")
+        and os.environ.get("TQ_TRITON_TIER2", "1").strip().lower() not in ("0", "false", "no", "off")
+        and can_use_triton_expval_all_z(qdev.states)
+        and qdev.states.ndim == qdev.n_wires + 1
+        and 0 < len(wires) == len(observables)
+        and all(isinstance(obs, tq.PauliZ) for obs in observables)
+        and all(isinstance(w, (int, np.integer)) and not isinstance(w, bool)
+                and 0 <= w < qdev.n_wires for w in wires)
+    )
+
+
 def expval(
         qdev: tq.QuantumDevice,
         wires: Union[int, List[int]],
         observables: Union[op.Observable, List[op.Observable]],
 ):
-    all_dims = np.arange(qdev.states.dim())
     if isinstance(wires, int):
         wires = [wires]
         observables = [observables]
 
+    if _should_use_triton_expval_all_z(qdev, wires, observables):
+        all_z = triton_expval_all_z(qdev.states)
+        if list(wires) == list(range(qdev.n_wires)):
+            return all_z
+        return all_z[:, wires]
+
+    all_dims = np.arange(qdev.states.dim())
     # rotation to the desired basis
     for wire, observable in zip(wires, observables):
         for rotation in observable.diagonalizing_gates():

@@ -16,6 +16,14 @@ else:
     QuantumDevice = None
 
 
+def _phase_column(params):
+    if params.ndim <= 1:
+        params = params.reshape(-1, 1)
+    elif params.ndim != 2 or params.shape[1] != 1:
+        raise ValueError("expected a scalar phase or one phase per batch item")
+    return params.type(C_DTYPE)
+
+
 def u1_matrix(params):
     """Compute unitary matrix for U1 gate.
 
@@ -26,7 +34,7 @@ def u1_matrix(params):
         torch.Tensor: The computed unitary matrix.
 
     """
-    phi = params.type(C_DTYPE)
+    phi = _phase_column(params)
     exp = torch.exp(1j * phi)
 
     return torch.stack(
@@ -54,7 +62,7 @@ def cu1_matrix(params):
         torch.Tensor: The computed unitary matrix.
 
     """
-    phi = params.type(C_DTYPE)
+    phi = _phase_column(params)
     exp = torch.exp(1j * phi)
 
     matrix = (
@@ -67,7 +75,7 @@ def cu1_matrix(params):
         .repeat(phi.shape[0], 1, 1)
     )
 
-    matrix[:, 3, 3] = exp
+    matrix[:, 3, 3] = exp[:, 0]
 
     return matrix.squeeze(0)
 
@@ -110,7 +118,7 @@ def u1(
 
     """
     name = "u1"
-    mat = mat_dict[name]
+    mat = _u1_mat_dict[name]
     gate_wrapper(
         name=name,
         mat=mat,
@@ -157,7 +165,7 @@ def cu1(
 
     """
     name = "cu1"
-    mat = mat_dict[name]
+    mat = _u1_mat_dict[name]
     gate_wrapper(
         name=name,
         mat=mat,

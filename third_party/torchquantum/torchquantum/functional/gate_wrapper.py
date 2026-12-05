@@ -8,6 +8,15 @@ from ..macro import C_DTYPE, F_DTYPE, ABC, ABC_ARRAY, INV_SQRT2
 from ..util.utils import pauli_eigs, diag
 from torchpack.utils.logging import logger
 from torchquantum.util import normalize_statevector
+from . import triton_tier2_gates as tier2
+from .triton_3q_bmm import (
+    can_use_triton_complex_bmm,
+    can_use_triton_reversible_3q,
+    can_use_triton_reversible_3q_density,
+    triton_apply_reversible_3q,
+    triton_apply_reversible_3q_density,
+    triton_complex_bmm,
+)
 from .triton_kernels import (
     is_triton_available,
     triton_apply_unitary_1q,
@@ -43,13 +52,66 @@ def _get_complex_backend() -> str:
 
     Supported values:
       - 'auto' (default): use 'triton' if available on CUDA/PPU else 'autograd_4gemm'
-      - 'triton': Tier 1 fused Triton 1q/2q kernels (fallback to autograd_4gemm for 3+q/einsum)
+      - 'triton': fused gate and BMM kernels when supported, with autograd_4gemm fallback
       - 'autograd_4gemm': Tier 0.2 Custom Autograd 4-GEMM real decomposition
       - 'autograd_3gemm': Tier 0.2 Custom Autograd Gauss 3-GEMM real decomposition
       - 'naive': Phase 1 baseline naive autograd real decomposition
       - 'native': PyTorch native complex bmm/einsum (CPU reference / NVIDIA CUDA)
     """
     return os.environ.get("TQ_COMPLEX_BACKEND", "auto").strip().lower()
+
+
+def _use_triton_tier2() -> bool:
+    return (
+        _get_complex_backend() in ("auto", "triton")
+        and os.environ.get("TQ_TRITON_TIER2", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
+
+
+_TIER2_ARITY = {
+    "rx": 1, "ry": 1, "cnot": 2, "swap": 2,
+    **tier2.PARAM_DIAG_ARITY, **tier2.FIXED_DIAG_ARITY,
+}
+
+
+def _try_apply_triton_tier2(q_device, name, wires, params, inverse):
+    arity = _TIER2_ARITY.get(name)
+    if arity is None or len(wires) != arity or not _use_triton_tier2():
+        return False
+
+    density = q_device.device_name == "noisedevice"
+    tensor = q_device.densities if density else q_device.states
+    eligible = tier2.can_use_triton_tier2_density if density else tier2.can_use_triton_tier2_state
+    if not eligible(tensor, wires):
+        return False
+
+    if name in ("rx", "ry") or name in tier2.PARAM_DIAG_ARITY:
+        if not tier2.can_use_triton_tier2_angle(params, tensor):
+            return False
+        if name in ("rx", "ry"):
+            apply = tier2.triton_apply_rot_1q_density if density else tier2.triton_apply_rot_1q
+            result = apply(tensor, params, wires[0], name, inverse)
+        else:
+            apply = tier2.triton_apply_param_diag_density if density else tier2.triton_apply_param_diag
+            result = apply(tensor, params, wires, name, inverse)
+    elif params is not None:
+        return False
+    elif name in tier2.FIXED_DIAG_ARITY:
+        apply = tier2.triton_apply_fixed_diag_density if density else tier2.triton_apply_fixed_diag
+        result = apply(tensor, wires, name, inverse)
+    else:
+        if name == "cnot":
+            apply = tier2.triton_apply_cnot_density if density else tier2.triton_apply_cnot
+        else:
+            apply = tier2.triton_apply_swap_density if density else tier2.triton_apply_swap
+        result = apply(tensor, wires, inverse)
+
+    if density:
+        q_device.densities = result
+    else:
+        q_device.states = result
+    return True
 
 
 def _bmm_4gemm(ar, ai, br, bi):
@@ -207,7 +269,7 @@ class _ComplexEinsumAutograd(torch.autograd.Function):
 
 
 def _complex_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Complex batched matmul supporting native, naive, autograd_4gemm, and autograd_3gemm."""
+    """Multiply batched operands using the selected complex backend."""
     if not (a.is_complex() or b.is_complex()):
         return a.bmm(b)
     backend = _get_complex_backend()
@@ -219,6 +281,8 @@ def _complex_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         real = torch.bmm(ar, br) - torch.bmm(ai, bi)
         imag = torch.bmm(ar, bi) + torch.bmm(ai, br)
         return torch.complex(real, imag)
+    if backend in ("auto", "triton") and can_use_triton_complex_bmm(a, b):
+        return triton_complex_bmm(a, b)
     use_3gemm = backend == "autograd_3gemm"
     return _ComplexBmmAutograd.apply(a, b, use_3gemm)
 
@@ -637,6 +701,20 @@ def gate_wrapper(
         )
     else:
         # in dynamic mode, the function is computed instantly
+        if method == "bmm" and _try_apply_triton_tier2(q_device, name, wires, params, inverse):
+            return
+        if (method == "bmm" and name in ("toffoli", "cswap")
+                and _get_complex_backend() in ("auto", "triton")):
+            # Both permutations are their own inverse.
+            if q_device.device_name == "noisedevice":
+                density = q_device.densities
+                if can_use_triton_reversible_3q_density(density, wires):
+                    q_device.densities = triton_apply_reversible_3q_density(density, wires, name)
+                    return
+            elif can_use_triton_reversible_3q(q_device.states, wires):
+                q_device.states = triton_apply_reversible_3q(q_device.states, wires, name)
+                return
+
         if isinstance(mat, Callable):
             if n_wires is None or name in [
                 "qubitunitary",
