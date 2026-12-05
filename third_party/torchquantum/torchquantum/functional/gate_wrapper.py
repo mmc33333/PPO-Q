@@ -1,4 +1,5 @@
 import functools
+import os
 import torch
 import numpy as np
 
@@ -7,6 +8,28 @@ from ..macro import C_DTYPE, F_DTYPE, ABC, ABC_ARRAY, INV_SQRT2
 from ..util.utils import pauli_eigs, diag
 from torchpack.utils.logging import logger
 from torchquantum.util import normalize_statevector
+from .triton_kernels import (
+    is_triton_available,
+    triton_apply_unitary_1q,
+    triton_apply_unitary_2q,
+    triton_apply_unitary_density,
+)
+
+
+def _should_use_triton(tensor: torch.Tensor, wires) -> bool:
+    backend = _get_complex_backend()
+    if backend not in ("auto", "triton"):
+        return False
+    if not is_triton_available():
+        return False
+    return (
+        tensor.is_cuda
+        and tensor.dtype == torch.complex64
+        and tensor.layout == torch.strided
+        and len(wires) in (1, 2)
+        and (tensor.ndim - 1) <= 30
+        and tensor.shape[0] <= 65535
+    )
 
 
 if TYPE_CHECKING:
@@ -15,26 +38,206 @@ else:
     QuantumDevice = None
 
 
+def _get_complex_backend() -> str:
+    """Resolve complex gate backend from TQ_COMPLEX_BACKEND env var.
+
+    Supported values:
+      - 'auto' (default): use 'triton' if available on CUDA/PPU else 'autograd_4gemm'
+      - 'triton': Tier 1 fused Triton 1q/2q kernels (fallback to autograd_4gemm for 3+q/einsum)
+      - 'autograd_4gemm': Tier 0.2 Custom Autograd 4-GEMM real decomposition
+      - 'autograd_3gemm': Tier 0.2 Custom Autograd Gauss 3-GEMM real decomposition
+      - 'naive': Phase 1 baseline naive autograd real decomposition
+      - 'native': PyTorch native complex bmm/einsum (CPU reference / NVIDIA CUDA)
+    """
+    return os.environ.get("TQ_COMPLEX_BACKEND", "auto").strip().lower()
+
+
+def _bmm_4gemm(ar, ai, br, bi):
+    real = torch.bmm(ar, br) - torch.bmm(ai, bi)
+    imag = torch.bmm(ar, bi) + torch.bmm(ai, br)
+    return torch.complex(real, imag)
+
+
+def _bmm_3gemm(ar, ai, br, bi):
+    p1 = torch.bmm(ar, br)
+    p2 = torch.bmm(ai, bi)
+    p3 = torch.bmm(ar + ai, br + bi)
+    real = p1 - p2
+    imag = p3 - p1 - p2
+    return torch.complex(real, imag)
+
+
+class _ComplexBmmAutograd(torch.autograd.Function):
+    """Memory-efficient custom autograd for complex bmm via real bmm (4-GEMM or Gauss 3-GEMM).
+
+    Saves only the original complex inputs (not intermediate real/imag GEMM tensors),
+    reducing activation VRAM from ~2.1x back to ~1.0x and skipping grad_a for non-trainable gates.
+    """
+
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor, use_3gemm: bool):
+        ctx.use_3gemm = use_3gemm
+        ctx.a_is_complex = a.is_complex()
+        ctx.b_is_complex = b.is_complex()
+        ctx.save_for_backward(a, b)
+
+        ar = a.real.contiguous() if ctx.a_is_complex else a.contiguous()
+        ai = a.imag.contiguous() if ctx.a_is_complex else torch.zeros_like(ar)
+        br = b.real.contiguous() if ctx.b_is_complex else b.contiguous()
+        bi = b.imag.contiguous() if ctx.b_is_complex else torch.zeros_like(br)
+
+        if use_3gemm:
+            return _bmm_3gemm(ar, ai, br, bi)
+        return _bmm_4gemm(ar, ai, br, bi)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        a, b = ctx.saved_tensors
+        need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        grad_a = None
+        grad_b = None
+
+        if not (need_a or need_b):
+            return None, None, None
+
+        gr = grad_output.real.contiguous() if grad_output.is_complex() else grad_output.contiguous()
+        gi = grad_output.imag.contiguous() if grad_output.is_complex() else torch.zeros_like(gr)
+
+        if need_a:
+            # grad_a = grad_output @ b^H = (gr + i gi) @ (br^T - i bi^T)
+            br_t = (b.real if ctx.b_is_complex else b).transpose(1, 2).contiguous()
+            bi_t = (b.imag if ctx.b_is_complex else torch.zeros_like(b)).transpose(1, 2).contiguous()
+            if ctx.use_3gemm:
+                q1 = torch.bmm(gr, br_t)
+                q2 = torch.bmm(gi, bi_t)
+                q3 = torch.bmm(gr + gi, br_t - bi_t)
+                gar = q1 + q2
+                gai = q3 - q1 + q2
+            else:
+                gar = torch.bmm(gr, br_t) + torch.bmm(gi, bi_t)
+                gai = torch.bmm(gi, br_t) - torch.bmm(gr, bi_t)
+            grad_a = torch.complex(gar, gai) if ctx.a_is_complex else gar
+
+        if need_b:
+            # grad_b = a^H @ grad_output = (ar^T - i ai^T) @ (gr + i gi)
+            ar_t = (a.real if ctx.a_is_complex else a).transpose(1, 2).contiguous()
+            ai_t = (a.imag if ctx.a_is_complex else torch.zeros_like(a)).transpose(1, 2).contiguous()
+            if ctx.use_3gemm:
+                r1 = torch.bmm(ar_t, gr)
+                r2 = torch.bmm(ai_t, gi)
+                r3 = torch.bmm(ar_t - ai_t, gr + gi)
+                gbr = r1 + r2
+                gbi = r3 - r1 + r2
+            else:
+                gbr = torch.bmm(ar_t, gr) + torch.bmm(ai_t, gi)
+                gbi = torch.bmm(ar_t, gi) - torch.bmm(ai_t, gr)
+            grad_b = torch.complex(gbr, gbi) if ctx.b_is_complex else gbr
+
+        return grad_a, grad_b, None
+
+
+class _ComplexEinsumAutograd(torch.autograd.Function):
+    """Memory-efficient custom autograd for complex binary einsum via real einsum."""
+
+    @staticmethod
+    def forward(ctx, eq: str, a: torch.Tensor, b: torch.Tensor, use_3gemm: bool):
+        ctx.eq = eq
+        ctx.use_3gemm = use_3gemm
+        ctx.a_is_complex = a.is_complex()
+        ctx.b_is_complex = b.is_complex()
+        ctx.save_for_backward(a, b)
+
+        ar = a.real if ctx.a_is_complex else a
+        ai = a.imag if ctx.a_is_complex else torch.zeros_like(ar)
+        br = b.real if ctx.b_is_complex else b
+        bi = b.imag if ctx.b_is_complex else torch.zeros_like(br)
+
+        if use_3gemm:
+            p1 = torch.einsum(eq, ar, br)
+            p2 = torch.einsum(eq, ai, bi)
+            p3 = torch.einsum(eq, ar + ai, br + bi)
+            return torch.complex(p1 - p2, p3 - p1 - p2)
+        real = torch.einsum(eq, ar, br) - torch.einsum(eq, ai, bi)
+        imag = torch.einsum(eq, ar, bi) + torch.einsum(eq, ai, br)
+        return torch.complex(real, imag)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        a, b = ctx.saved_tensors
+        need_a, need_b = ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        grad_a = None
+        grad_b = None
+        if not (need_a or need_b):
+            return None, None, None, None
+
+        lhs, rhs = ctx.eq.replace(" ", "").split("->")
+        lhs_a, lhs_b = lhs.split(",")
+        gr = grad_output.real if grad_output.is_complex() else grad_output
+        gi = grad_output.imag if grad_output.is_complex() else torch.zeros_like(gr)
+
+        if need_a:
+            eq_a = f"{rhs},{lhs_b}->{lhs_a}"
+            br = b.real if ctx.b_is_complex else b
+            bi = b.imag if ctx.b_is_complex else torch.zeros_like(br)
+            if ctx.use_3gemm:
+                q1 = torch.einsum(eq_a, gr, br)
+                q2 = torch.einsum(eq_a, gi, bi)
+                q3 = torch.einsum(eq_a, gr + gi, br - bi)
+                gar, gai = q1 + q2, q3 - q1 + q2
+            else:
+                gar = torch.einsum(eq_a, gr, br) + torch.einsum(eq_a, gi, bi)
+                gai = torch.einsum(eq_a, gi, br) - torch.einsum(eq_a, gr, bi)
+            grad_a = torch.complex(gar, gai) if ctx.a_is_complex else gar
+
+        if need_b:
+            eq_b = f"{lhs_a},{rhs}->{lhs_b}"
+            ar = a.real if ctx.a_is_complex else a
+            ai = a.imag if ctx.a_is_complex else torch.zeros_like(ar)
+            if ctx.use_3gemm:
+                r1 = torch.einsum(eq_b, ar, gr)
+                r2 = torch.einsum(eq_b, ai, gi)
+                r3 = torch.einsum(eq_b, ar - ai, gr + gi)
+                gbr, gbi = r1 + r2, r3 - r1 + r2
+            else:
+                gbr = torch.einsum(eq_b, ar, gr) + torch.einsum(eq_b, ai, gi)
+                gbi = torch.einsum(eq_b, ar, gi) - torch.einsum(eq_b, ai, gr)
+            grad_b = torch.complex(gbr, gbi) if ctx.b_is_complex else gbr
+
+        return None, grad_a, grad_b, None
+
+
 def _complex_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Complex batched matmul via real bmm for backends lacking cublasCgemmStridedBatched (e.g. PPU HGGC)."""
-    if a.is_complex() or b.is_complex():
+    """Complex batched matmul supporting native, naive, autograd_4gemm, and autograd_3gemm."""
+    if not (a.is_complex() or b.is_complex()):
+        return a.bmm(b)
+    backend = _get_complex_backend()
+    if backend == "native":
+        return a.bmm(b)
+    if backend == "naive":
         ar, ai = a.real.contiguous(), a.imag.contiguous()
         br, bi = b.real.contiguous(), b.imag.contiguous()
         real = torch.bmm(ar, br) - torch.bmm(ai, bi)
         imag = torch.bmm(ar, bi) + torch.bmm(ai, br)
         return torch.complex(real, imag)
-    return a.bmm(b)
+    use_3gemm = backend == "autograd_3gemm"
+    return _ComplexBmmAutograd.apply(a, b, use_3gemm)
 
 
 def _complex_einsum(eq: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Complex einsum via real einsum for backends lacking cublasCgemmStridedBatched (e.g. PPU HGGC)."""
-    if a.is_complex() or b.is_complex():
+    """Complex einsum supporting native, naive, autograd_4gemm, and autograd_3gemm."""
+    if not (a.is_complex() or b.is_complex()):
+        return torch.einsum(eq, a, b)
+    backend = _get_complex_backend()
+    if backend == "native":
+        return torch.einsum(eq, a, b)
+    if backend == "naive":
         ar, ai = a.real, a.imag
         br, bi = b.real, b.imag
         real = torch.einsum(eq, ar, br) - torch.einsum(eq, ai, bi)
         imag = torch.einsum(eq, ar, bi) + torch.einsum(eq, ai, br)
         return torch.complex(real, imag)
-    return torch.einsum(eq, a, b)
+    use_3gemm = backend == "autograd_3gemm"
+    return _ComplexEinsumAutograd.apply(eq, a, b, use_3gemm)
 
 
 def apply_unitary_einsum(state, mat, wires):
@@ -139,6 +342,11 @@ def apply_unitary_bmm(state, mat, wires):
     #         raise err
     mat = mat.type(C_DTYPE).to(state.device)
 
+    if _should_use_triton(state, device_wires):
+        if len(device_wires) == 1:
+            return triton_apply_unitary_1q(state, mat, device_wires[0])
+        return triton_apply_unitary_2q(state, mat, device_wires)
+
     devices_dims = [w + 1 for w in device_wires]
     permute_to = list(range(state.dim()))
     for d in sorted(devices_dims, reverse=True):
@@ -238,7 +446,7 @@ def apply_unitary_density_einsum(density, mat, wires):
 
     new_density = _complex_einsum(einsum_indices, mat, density)
 
-    """
+    r"""
     Compute U \rho U^\dagger
     """
     print("dagger")
@@ -296,7 +504,11 @@ def apply_unitary_density_bmm(density, mat, wires):
     device_wires = wires
     n_qubit = density.dim() // 2
     mat = mat.type(C_DTYPE).to(density.device)
-    """
+
+    if _should_use_triton(density, device_wires):
+        return triton_apply_unitary_density(density, mat, device_wires)
+
+    r"""
     Compute U \rho
     """
     devices_dims = [w + 1 for w in device_wires]
@@ -317,10 +529,10 @@ def apply_unitary_density_bmm(density, mat, wires):
         expand_shape = [bsz] + list(mat.shape)
         new_density = _complex_bmm(mat.expand(expand_shape), permuted)
     new_density = new_density.view(original_shape).permute(permute_back)
-    """
+    r"""
     Compute \rho U^\dagger 
     """
-    matdag = torch.conj(mat)
+    matdag = torch.conj(mat).transpose(-1, -2)
     matdag = matdag.type(C_DTYPE).to(density.device)
 
     devices_dims_dag = [n_qubit + w + 1 for w in device_wires]
@@ -329,7 +541,7 @@ def apply_unitary_density_bmm(density, mat, wires):
         del permute_to_dag[d]
     permute_to_dag = permute_to_dag + devices_dims_dag
     permute_back_dag = list(np.argsort(permute_to_dag))
-    permuted_dag = new_density.permute(permute_to_dag).reshape([original_shape[0], -1, matdag.shape[0]])
+    permuted_dag = new_density.permute(permute_to_dag).reshape([original_shape[0], -1, matdag.shape[-2]])
 
     if len(matdag.shape) > 2:
         # both matrix and state are in batch mode

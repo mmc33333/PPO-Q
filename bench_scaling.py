@@ -18,7 +18,12 @@ def sync(device):
 def main():
     parser = argparse.ArgumentParser(description="Micro-benchmark PQCLayer forward+backward scaling across qubit counts and batch sizes.")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--mode", type=str, choices=["real_decomp", "native"], default="real_decomp")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=["real_decomp", "naive", "autograd_4gemm", "autograd_3gemm", "triton", "native"],
+        default="real_decomp",
+    )
     parser.add_argument("--wires", type=str, default="4,8,10,12,14,16,18")
     parser.add_argument("--batches", type=str, default="16,64,256")
     parser.add_argument("--n-blocks", type=int, default=2)
@@ -30,7 +35,9 @@ def main():
     device = torch.device(args.device)
     dev_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
 
-    if args.mode == "native":
+    backend_mode = "naive" if args.mode == "real_decomp" else args.mode
+    os.environ["TQ_COMPLEX_BACKEND"] = backend_mode
+    if backend_mode == "native":
         gw._complex_bmm = lambda a, b: a.bmm(b)
         gw._complex_einsum = lambda eq, a, b: torch.einsum(eq, a, b)
 
