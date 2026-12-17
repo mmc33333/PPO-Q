@@ -21,7 +21,7 @@ measure = import_module("torchquantum.measurement.measurements")
 DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 LEVELS = [(0, False, None), (1, False, None), (2, False, None),
           (2, True, 2), (2, True, 4), (2, True, None)]
-BUILTINS = set("rx ry rz phaseshift u1 rzz crz cu1 pauliz s sdg t tdg cz cs csdg ccz cnot swap toffoli cswap".split())
+BUILTINS = set("rx ry rz phaseshift u1 rzz crz cu1 pauliz s sdg t tdg cz cs csdg ccz cnot swap toffoli cswap cy".split())
 
 
 class LayeredConfigTests(unittest.TestCase):
