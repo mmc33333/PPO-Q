@@ -22,6 +22,7 @@ DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 LEVELS = [(0, False, None), (1, False, None), (2, False, None),
           (2, True, 2), (2, True, 4), (2, True, None)]
 BUILTINS = set("rx ry rz phaseshift u1 rzz crz cu1 pauliz s sdg t tdg cz cs csdg ccz cnot swap toffoli cswap".split())
+BUILTINS.update("hadamard paulix pauliy sx sxdg crx cry rxx ryy rzx".split())
 
 
 class LayeredConfigTests(unittest.TestCase):
@@ -111,6 +112,7 @@ class LayeredConfigTests(unittest.TestCase):
         self.assertEqual(set(tq.list_triton_gates()), BUILTINS)
         aliases = {"cx": "cnot", "p": "phaseshift", "z": "pauliz", "zz": "rzz", "cp": "cu1",
                    "cr": "cu1", "cphase": "cu1", "ccx": "toffoli", "ccnot": "toffoli"}
+        aliases.update(h="hadamard", x="paulix", y="pauliy", xx="rxx", yy="ryy", zx="rzx")
         self.assertEqual(tq.list_triton_gates(include_aliases=True), sorted(BUILTINS.union(aliases)))
         for alias, name in aliases.items():
             self.assertIs(tq.get_triton_gate_spec(alias.upper()), tq.get_triton_gate_spec(name))
@@ -201,7 +203,8 @@ class LayeredConfigTests(unittest.TestCase):
                     return stack.enter_context(patch.object(module, fn, wraps=getattr(module, fn)))
 
                 generic = [spy(gw, n) for n in ("triton_apply_unitary_1q", "triton_apply_unitary_2q", "triton_complex_bmm")]
-                specialized = spy(tier2, "triton_apply_rot_1q")
+                specialized = [spy(tier2, name) for name in ("triton_apply_rot_1q",
+                               "triton_apply_fixed_1q", "triton_apply_rot_2q")]
                 reversible = spy(import_module("torchquantum.functional.triton_3q_bmm"), "triton_apply_reversible_3q")
                 measure_z = spy(measure, "triton_expval_all_z")
                 fused = [spy(fusion_opt.tier3, "triton_apply_small_tape"), spy(tier2, "triton_apply_cx_sequence"),
@@ -213,8 +216,8 @@ class LayeredConfigTests(unittest.TestCase):
                 dev.toffoli([0, 2, 1])
                 dev.c3x([0, 2, 1, 3])
                 tq.MeasureAll(tq.PauliZ)(dev)
-                self.assertEqual([m.called for m in generic], [level >= 1] * 3)
-                self.assertEqual([specialized.called, reversible.called, measure_z.called], [level == 2] * 3)
+                self.assertEqual([m.called for m in generic], [level == 1, level == 1, level >= 1])
+                self.assertEqual([m.called for m in specialized + [reversible, measure_z]], [level == 2] * 5)
                 self.assertFalse(any(m.called for m in fused))
 
     def test_fusion_group_boundaries(self):
