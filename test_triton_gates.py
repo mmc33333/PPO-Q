@@ -10,6 +10,7 @@ from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "third_party" / "torchquantum"))
@@ -164,6 +165,71 @@ class TestGatePlugins(unittest.TestCase):
                             else:
                                 self.assertIsNone(grad)
                             torch.testing.assert_close(angle, dp, atol=1e-5, rtol=0)
+
+    @gpu
+    def test_numpy_wire_indices(self):
+        for density in (False, True):
+            x = random_input(5, 3, density)
+            g = torch.randn_like(x)
+            for name, (arity, width) in {"cy": (2, 0), **GATES}.items():
+                p = torch.randn(3, width) if width else None
+                wires = [4, 0, 2, 1, 3][:arity]
+                ref = evaluate(name, x, g, p, wires, density, True, 0)
+                for dtype in (np.int32, np.int64):
+                    indices = [dtype(w) for w in wires]
+                    with self.subTest(name=name, density=density, dtype=dtype), \
+                         patch.object(gw, "_build_gate_matrix", side_effect=AssertionError(name)):
+                        got = evaluate(name, x.cuda(), g.cuda(), p, indices, density, True, 2)
+                        torch.testing.assert_close(got, ref, atol=1e-5, rtol=0)
+
+    def test_operator_shared_vector(self):
+        for name, cls in (("u2", tq.U2), ("u3", tq.U3), ("rot", tq.Rot),
+                          ("cu2", tq.CU2), ("cu3", tq.CU3), ("crot", tq.CRot)):
+            arity, width = GATES[name]
+            wires = [2, 0][:arity]
+            x = random_input(3, 3, False)
+            g = torch.randn_like(x)
+            p = torch.randn(width)
+            ref = evaluate(name, x, g, p[None], wires, False, False, 0)
+            for level in ([0, 1, 2] if is_triton_available() else [0]):
+                with self.subTest(name=name, level=level):
+                    device = "cuda" if level else "cpu"
+                    dev = tq.QuantumDevice(3, bsz=3, device=device, triton_level=level, fusion=False)
+                    a = x.to(device).requires_grad_()
+                    v = p.to(device).detach().requires_grad_()
+                    dev.states = a
+                    with patch.object(gw, "_build_gate_matrix", wraps=gw._build_gate_matrix) as build:
+                        cls()(dev, wires=np.int64(wires[0]) if arity == 1 else wires, params=v)
+                        y = dev.states
+                        dx, dp = torch.autograd.grad(y, (a, v), g.to(device))
+                    self.assertEqual(build.called, level < 2)
+                    got = tuple(t.detach().cpu() for t in (y, dx, dp))
+                    torch.testing.assert_close(got, (ref[0], ref[1], ref[2][0]), atol=1e-5, rtol=0)
+
+    def test_unified_benchmark_coverage(self):
+        import bench_tier2
+
+        expected = {"cy": (2, 0), **GATES}
+        self.assertEqual(bench_tier2.PLUGIN_GATES, expected)
+        seen = set()
+        for meta, _, inputs in bench_tier2.gate_cases():
+            name = meta["case"]
+            if name not in expected:
+                continue
+            arity, width = expected[name]
+            wires = meta["wires"]
+            self.assertEqual(len(set(wires)), arity)
+            self.assertTrue(all(0 <= w < meta["n_wires"] for w in wires))
+            rows = 1 if meta["layout"] == "shared" else meta["batch_size"]
+            self.assertEqual(inputs["params" if width else "upstream"].shape, (rows, width or 1))
+            seen.add((name, meta["kind"], meta["layout"], meta["inverse"]))
+        self.assertEqual(seen, {
+            (name, kind, layout, inverse)
+            for name, (_, width) in expected.items()
+            for kind in ("state", "density")
+            for layout in (("shared", "batch") if width else ("upstream",))
+            for inverse in (False, True)
+        })
 
     @gpu
     def test_ineligible_inputs(self):

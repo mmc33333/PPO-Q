@@ -533,6 +533,8 @@ def gate_wrapper(
     """
     if params is not None and not isinstance(params, torch.Tensor):
         params = torch.tensor(params, dtype=C_DTYPE if name in _MATRIX_PARAMS else F_DTYPE)
+    if isinstance(wires, np.integer):
+        wires = int(wires)
     wires = [wires] if isinstance(wires, int) else wires
 
     if q_device.record_op:

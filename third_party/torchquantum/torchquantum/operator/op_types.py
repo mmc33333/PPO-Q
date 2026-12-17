@@ -7,6 +7,7 @@ from abc import ABCMeta
 from ..macro import C_DTYPE, F_DTYPE
 from typing import Iterable, Union, List
 from enum import IntEnum
+from ..functional.gate_wrapper import _format_gate_params
 
 __all__ = [
     "Operator",
@@ -216,10 +217,9 @@ class Operator(tq.QuantumModule):
         if params is not None:
             self.params = params
 
-        if self.params is not None:
-            self.params = (
-                self.params.unsqueeze(-1) if self.params.dim() == 1 else self.params
-            )
+        if self.params is not None and self.params.dim() == 1:
+            # Match the functional API for shared Euler vectors and batched scalar gates.
+            self.params = _format_gate_params(getattr(self, "op_name", ""), self.params)
 
         if wires is not None:
             # update the wires

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "third_party" / "torchq
 import torchquantum as tq
 from torchquantum import functional as tqf
 from torchquantum.functional.triton_kernels import is_triton_available, triton
+from bench_tier2 import LAYER_SIZES, PLUGIN_GATES
 from bench_triton_cy import graph_timings
 from test_triton_gates import GATES
 from test_triton_cy import random_input
@@ -35,6 +36,8 @@ LEVELS = {"native": 0, "generic": 1, "resident": 1, "special": 2}
 CASES = [(6, 256, False, False, True), (8, 32, False, True, False),
          (12, 128, False, False, False), (16, 64, False, True, True),
          (20, 16, False, False, False), (8, 32, True, True, False)]
+SWEEP_CASES = [(n, b, False, False, False)
+               for n, b in (*LAYER_SIZES, (8, 1), (14, 1), (20, 1))]
 
 
 def measure(step, iters):
@@ -87,6 +90,11 @@ def benchmark(dev, name, x, g, p, wires, density, args, rng):
                     raise AssertionError((name, path, wires, errors[path]))
             del out, result
     del ref
+    if args.sweep:
+        # Native remains the correctness reference. Time the two Triton paths
+        # and the preloaded fixed-matrix control for the complete training step.
+        paths.remove("native")
+        del samples["native"]
     for iteration in range(args.rounds + 1):
         rng.shuffle(paths)
         for path in paths:
@@ -94,6 +102,9 @@ def benchmark(dev, name, x, g, p, wires, density, args, rng):
             with patch.dict(table, resident) if path == "resident" else nullcontext():
                 if iteration == 0:
                     measure(train, args.warmup)
+                    continue
+                if args.sweep:
+                    samples[path].append(dict(train_us=measure(train, args.iters)))
                     continue
                 fwd = measure(forward, args.iters)
                 y = forward()
@@ -117,25 +128,36 @@ def benchmark(dev, name, x, g, p, wires, density, args, rng):
                 median=medians, samples=samples, errors=errors)
 
 
+def placements(n, arity, reverse, sweep, both_orders):
+    order = [0, n - 1, 1, n - 2, 2][:arity]
+    if reverse:
+        order = [n - 1 - i for i in order]
+    yield "outer", order
+    if sweep:
+        start = n // 2 if arity == 1 else (n - arity) // 2
+        yield "middle", list(range(start, start + arity))
+    if both_orders and arity > 1:
+        yield "reversed", order[::-1]
+
+
 def run_case(case, args, rng):
     n, batch, density, reverse, shared = case
     cls = tq.NoiseDevice if density else tq.QuantumDevice
     dev = cls(n, bsz=batch, device="cuda", fusion=False, memory_mode="none")
     x = random_input(n, batch, density).cuda().requires_grad_()
     g = torch.randn_like(x) / batch**0.5
-    order = [0, n - 1, 1, n - 2, 2]
-    if reverse:
-        order = [n - 1 - i for i in order]
     print(f"{'rho' if density else 'psi'} n={n} B={batch}, shared={shared}", flush=True)
     for name in args.gates:
         arity, width = SPECS[name]
+        if arity > n:
+            print(f"  {name:8s} N/A (requires {arity} wires)", flush=True)
+            yield dict(gate=name, n=n, batch=batch, density=density, status="N/A",
+                       reason=f"requires {arity} wires")
+            continue
         p = torch.randn(1 if shared else batch, width, device=x.device, requires_grad=True) if width else None
-        choices = [order[:arity]]
-        if args.both_orders and arity > 1:
-            choices.append(choices[0][::-1])
-        for wires in choices:
+        for layout, wires in placements(n, arity, reverse, args.sweep, args.both_orders):
             row = benchmark(dev, name, x, g, p, wires, density, args, rng)
-            row.update(n=n, batch=batch, density=density)
+            row.update(n=n, batch=batch, density=density, layout=layout)
             med = row["median"]
             base, spec = (med[k]["train_us"] for k in ("generic", "special"))
             print(f"  {name:8s} {wires} {base:8.1f} / {spec:8.1f} us   {base/spec:5.2f}x", flush=True)
@@ -147,12 +169,28 @@ def main():
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--rounds", type=int, default=5)
-    parser.add_argument("--gates", nargs="+", choices=list(SPECS), default=list(SPECS))
+    parser.add_argument("--gates", nargs="+", choices=list(SPECS))
+    parser.add_argument("--sweep", action="store_true",
+                        help="time combined forward/backward at all layer sizes plus batch 1, on outer and middle wires")
+    parser.add_argument("--size", nargs=2, type=int, metavar=("QUBITS", "BATCH"),
+                        help="repeat one of the --sweep sizes with the same wire layouts")
     parser.add_argument("--both-orders", action="store_true", help="also reverse the wire list")
     parser.add_argument("--cuda-graph", action="store_true",
                         help="also compare resident and specialized GPU replay times for fixed gates")
-    parser.add_argument("--output", type=Path, default=Path("bench_results/triton_gates.json"))
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    cases = SWEEP_CASES if args.sweep else CASES
+    if args.size is not None:
+        cases = [case for case in cases if case[:2] == tuple(args.size)]
+        if not args.sweep or not cases:
+            parser.error("--size requires --sweep and a size in the sweep")
+    if args.gates is None:
+        args.gates = list(PLUGIN_GATES if args.sweep else SPECS)
+    if args.output is None:
+        stem = "triton_gate_sweep" if args.sweep else "triton_gates"
+        if args.size is not None:
+            stem += f"_{args.size[0]}q_b{args.size[1]}"
+        args.output = Path("bench_results") / (stem + ".json")
     if min(args.warmup, args.iters, args.rounds) < 1 or not is_triton_available():
         parser.error("positive repetition counts and CUDA/PPU Triton required")
     torch.manual_seed(2718)
@@ -161,10 +199,10 @@ def main():
                 python=platform.python_version(), platform=platform.platform(), seed=2718,
                 dtype="complex64", fusion=False, memory_mode="none", inverse=False,
                 warmup=args.warmup, iters=args.iters, rounds=args.rounds, cuda_graph=args.cuda_graph,
-                both_orders=args.both_orders, rows=[])
+                both_orders=args.both_orders, sweep=args.sweep, rows=[])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with patch.dict(os.environ, TQ_COMPLEX_BACKEND="native"):
-        for case in CASES:
+        for case in cases:
             data["rows"].extend(run_case(case, args, rng))
             args.output.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
 
