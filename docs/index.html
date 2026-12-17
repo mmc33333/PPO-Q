@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>国产芯片上的量子态高速模拟与量子强化学习 · 全 8 关动态演示</title>
+<style>
+:root {
+  --purple: #620b6e;
+  --purple-dark: #4c0756;
+  --purple-soft: #f5ebf7;
+  --ink: #111827;
+  --ink-2: #27303f;
+  --muted: #526071;
+  --border: #e2e8f0;
+  --bg: #f8fafc;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+header {
+  background: var(--purple);
+  color: #ffffff;
+  padding: 24px 18px 20px;
+}
+.header-inner {
+  max-width: 980px;
+  margin: 0 auto;
+}
+.eyebrow {
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  opacity: 0.85;
+  margin-bottom: 6px;
+}
+h1 {
+  font-size: clamp(20px, 5vw, 30px);
+  font-weight: 800;
+  line-height: 1.28;
+}
+.subtitle {
+  margin-top: 8px;
+  font-size: 13.5px;
+  color: #f3e8f5;
+}
+.kpi-strip {
+  max-width: 980px;
+  margin: 14px auto 0;
+  padding: 0 14px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+.kpi {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--purple);
+  border-radius: 6px;
+  padding: 10px 10px;
+  text-align: center;
+}
+.kpi-val {
+  font-size: clamp(16px, 4vw, 22px);
+  font-weight: 800;
+  color: var(--purple);
+  line-height: 1.2;
+}
+.kpi-lbl {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 3px;
+}
+main {
+  max-width: 980px;
+  margin: 18px auto 36px;
+  padding: 0 14px;
+}
+.sec-title {
+  background: var(--purple);
+  color: #ffffff;
+  font-size: 15.5px;
+  font-weight: 700;
+  padding: 6px 12px;
+  margin-bottom: 14px;
+  letter-spacing: 0.03em;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+@media (max-width: 680px) {
+  .grid { grid-template-columns: 1fr; }
+}
+.card {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+.card-head {
+  padding: 10px 14px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid #f1f5f9;
+}
+.card-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.card-env {
+  font-size: 12px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.badge {
+  display: inline-block;
+  background: var(--purple-soft);
+  color: var(--purple);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.media-box {
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  cursor: zoom-in;
+}
+.media-box img {
+  width: 100%;
+  max-height: 280px;
+  object-fit: contain;
+  display: block;
+  border-radius: 4px;
+}
+.card-desc {
+  padding: 8px 14px 12px;
+  font-size: 13px;
+  color: var(--ink-2);
+  border-top: 1px solid #f8fafc;
+}
+footer {
+  max-width: 980px;
+  margin: 0 auto 32px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  color: var(--muted);
+  text-align: center;
+}
+footer a {
+  color: var(--purple);
+  text-decoration: none;
+  font-weight: 600;
+}
+footer a:hover { text-decoration: underline; }
+
+/* Simple lightbox */
+#lightbox {
+  position: fixed; inset: 0;
+  background: rgba(15, 23, 42, 0.82);
+  display: none; align-items: center; justify-content: center;
+  padding: 16px; z-index: 999; cursor: zoom-out;
+}
+#lightbox.open { display: flex; }
+#lightbox img {
+  max-width: 96vw; max-height: 88vh;
+  background: #ffffff; border-radius: 8px; padding: 6px;
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="header-inner">
+    <div class="eyebrow">PPO-Q · 国产平头哥 PPU-ZW810E 实测动态演示</div>
+    <h1>国产芯片上的量子态高速模拟与量子强化学习</h1>
+    <p class="subtitle">全部 8 个经典物理控制任务均在平头哥 PPU-ZW810E 上端到端训练完成（上层算法零修改，点击任意动图可放大查看）。</p>
+  </div>
+</header>
+
+<section class="kpi-strip" aria-label="核心指标">
+  <div class="kpi">
+    <div class="kpi-val">8.92 h → 2.36 h</div>
+    <div class="kpi-lbl">全 8 关串行提速 3.78×（8 卡 1.22 h）</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-val">最高 19.3×</div>
+    <div class="kpi-lbl">变分电路单步提速（快过 4060 33.9×）</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-val">546 / 546</div>
+    <div class="kpi-lbl">精度回归全通过（&lt; 10⁻⁵）</div>
+  </div>
+</section>
+
+<main>
+  <div class="sec-title">全 8 关物理控制实时评估动图（GIF）</div>
+  <div class="grid">
+    <article class="card">
+      <div class="card-head">
+        <div><span class="card-title">1. 双足机器人行走</span> <span class="card-env">BipedalWalker-v3 · 4q</span></div>
+        <span class="badge">最优 303.96（通关）</span>
+      </div>
+      <div class="media-box"><img src="gifs/BipedalWalker.gif" alt="双足机器人行走动态演示" loading="lazy"></div>
+      <div class="card-desc">连续 4 维关节力矩控制，量子策略稳定跨过复杂起伏地形并突破官方 300 分通关线。</div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div><span class="card-title">2. 连续登月器软着陆</span> <span class="card-env">LunarLander(C) · 4q</span></div>
+        <span class="badge">最优 297.5</span>
+      </div>
+      <div class="media-box"><img src="gifs/LunarLanderC.gif" alt="连续登月器动态演示" loading="lazy"></div>
+      <div class="card-desc">连续推力矢量控制，精准修正姿态并平稳降落至双旗帜着陆平台中央。</div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div><span class="card-title">3. 离散登月器软着陆</span> <span class="card-env">LunarLander-v2 · 4q</span></div>
+        <span class="badge">最优 287.2</span>
+      </div>
+      <div class="media-box"><img src="gifs/LunarLander.gif" alt="离散登月器动态演示" loading="lazy"></div>
+      <div class="card-desc">离散喷口点火控制，4 种子验证均值 193.9，最优回合高分完成平稳软着陆。</div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div><span class="card-title">4. 倒立摆平衡</span> <span class="card-env">CartPole-v1 · 4q</span></div>
+        <span class="badge">最优 500.0（满分）</span>
+      </div>
+      <div class="media-box"><img src="gifs/CartPole-v1.gif" alt="倒立摆动态演示" loading="lazy"></div>
+      <div class="card-desc">经典不稳定平衡控制，量子策略以全回合 500 步满分稳态保持摆杆竖直。</div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div><span class="card-title">5. 单摆甩起与稳态</span> <span class="card-env">Pendulum-v1 · 3q</span></div>
+        <span class="badge">最优 −127.4</span>
+      </div>
+      <div class="media-box"><img src="gifs/Pendulum.gif" alt="单摆动态演示" loading="lazy"></div>
+      <div class="card-desc">连续力矩摆起与顶部稳定；4 种子配对对照与原版曲线高度一致，训练提速 4.22×。</div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div><span class="card-title">6. 双摆甩起</span> <span class="card-env">Acrobot-v1 · 4q</span></div>
+        <span class="badge">63 步达标（−63.0）</span>
+      </div>
+      <div class="media-box"><img src="gifs/Acrobot.gif" alt="双摆动态演示" loading="lazy"></div>
+      <div class="card-desc">欠驱动双连杆非线性系统，仅用 63 步将末端甩升越过目标高度线。</div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div><span class="card-title">7. 离散冲坡车</span> <span class="card-env">MountainCar-v0 · 2q</span></div>
+        <span class="badge">90 步登顶（−90.0）</span>
+      </div>
+      <div class="media-box"><img src="gifs/MountainCar.gif" alt="离散冲坡车动态演示" loading="lazy"></div>
+      <div class="card-desc">仅 2 比特电路即学会来回蓄势冲上右侧山顶旗帜。</div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <div><span class="card-title">8. 连续冲坡车</span> <span class="card-env">MountainCar(C) · 2q</span></div>
+        <span class="badge">登顶 +34.4</span>
+      </div>
+      <div class="media-box"><img src="gifs/MountainCarC.gif" alt="连续冲坡车动态演示" loading="lazy"></div>
+      <div class="card-desc">单环境 2 比特连续控制任务，经片上电路融合后在 PPU 上相对 92 核 CPU 实现 2.30× 反超。</div>
+    </article>
+  </div>
+</main>
+
+<footer>
+  代码与复现说明见 GitHub 仓库：<a href="https://github.com/mmc33333/PPO-Q" target="_blank" rel="noopener">github.com/mmc33333/PPO-Q</a>
+</footer>
+
+<div id="lightbox" role="dialog" aria-label="放大预览"><img src="" alt=""></div>
+<script>
+const lb = document.getElementById('lightbox');
+const lbImg = lb.querySelector('img');
+document.querySelectorAll('.media-box img').forEach(img => {
+  img.addEventListener('click', () => {
+    lbImg.src = img.src;
+    lbImg.alt = img.alt;
+    lb.classList.add('open');
+  });
+});
+lb.addEventListener('click', () => lb.classList.remove('open'));
+</script>
+</body>
+</html>
