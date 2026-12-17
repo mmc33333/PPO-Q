@@ -27,6 +27,18 @@ class TestGateMatrixFallback(unittest.TestCase):
         dev.u2(1, params=torch.tensor([[0., math.pi]]))
         torch.testing.assert_close(dev.states.flatten(1), torch.kron(torch.eye(2), h).to(basis))
 
+    def test_shared_angle_vectors(self):
+        for name in ("u2", "cu2", "u3", "cu3", "rot", "crot"):
+            with self.subTest(name=name):
+                dev = tq.QuantumDevice(2, bsz=3, triton_level=0)
+                x = torch.randn(3, 2, 2, dtype=torch.complex64)
+                dev.states = x
+                wires = [0, 1] if name.startswith("c") else [1]
+                p = torch.randn(2 if name.endswith("2") else 3)
+                getattr(dev, name)(wires, params=p.tolist())
+                getattr(dev, name)(wires, params=p[None, :], inverse=True)
+                torch.testing.assert_close(dev.states, x)
+
     def test_controlled_block_and_batch_gradients(self):
         torch.manual_seed(117)
         for width, build in [(2, tqf.cu2_matrix), (3, tqf.cu3_matrix)]:

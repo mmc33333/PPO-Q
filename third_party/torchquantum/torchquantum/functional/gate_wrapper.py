@@ -436,6 +436,7 @@ def apply_unitary_density_bmm(density, mat, wires):
 
 
 _MATRIX_PARAMS = {"qubitunitary", "qubitunitaryfast", "qubitunitarystrict"}
+_EULER_WIDTH = {"u2": 2, "cu2": 2, "u3": 3, "cu3": 3, "rot": 3, "crot": 3}
 
 
 def _format_gate_params(name, params):
@@ -443,6 +444,9 @@ def _format_gate_params(name, params):
         return None
     if name in _MATRIX_PARAMS:
         return params.unsqueeze(0) if params.ndim == 2 else params
+    # A flat Euler tuple is one shared row, not a batch of single angles.
+    if params.ndim == 1 and params.numel() == _EULER_WIDTH.get(name):
+        return params.unsqueeze(0)
     if params.ndim < 2:
         return params.reshape(-1, 1)
     return params
