@@ -21,7 +21,8 @@ measure = import_module("torchquantum.measurement.measurements")
 DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 LEVELS = [(0, False, None), (1, False, None), (2, False, None),
           (2, True, 2), (2, True, 4), (2, True, None)]
-BUILTINS = set("rx ry rz phaseshift u1 rzz crz cu1 pauliz s sdg t tdg cz cs csdg ccz cnot swap toffoli cswap".split())
+BUILTINS = set(("rx ry rz phaseshift u1 rzz crz cu1 pauliz s sdg t tdg cz cs csdg ccz cnot swap toffoli cswap "
+                "cy chadamard csx iswap sswap c3x c4x u2 u3 rot cu2 cu3 crot").split())
 
 
 class LayeredConfigTests(unittest.TestCase):
@@ -110,7 +111,8 @@ class LayeredConfigTests(unittest.TestCase):
     def test_registry_and_fallback(self):
         self.assertEqual(set(tq.list_triton_gates()), BUILTINS)
         aliases = {"cx": "cnot", "p": "phaseshift", "z": "pauliz", "zz": "rzz", "cp": "cu1",
-                   "cr": "cu1", "cphase": "cu1", "ccx": "toffoli", "ccnot": "toffoli"}
+                   "cr": "cu1", "cphase": "cu1", "ccx": "toffoli", "ccnot": "toffoli",
+                   "ch": "chadamard", "u": "u3"}
         self.assertEqual(tq.list_triton_gates(include_aliases=True), sorted(BUILTINS.union(aliases)))
         for alias, name in aliases.items():
             self.assertIs(tq.get_triton_gate_spec(alias.upper()), tq.get_triton_gate_spec(name))
@@ -211,7 +213,7 @@ class LayeredConfigTests(unittest.TestCase):
                 dev.hadamard(1)
                 dev.crx([2, 0], params=0.3)
                 dev.toffoli([0, 2, 1])
-                dev.c3x([0, 2, 1, 3])
+                dev.c3sx([0, 2, 1, 3])  # Exercise the unregistered 4-wire BMM fallback.
                 tq.MeasureAll(tq.PauliZ)(dev)
                 self.assertEqual([m.called for m in generic], [level >= 1] * 3)
                 self.assertEqual([specialized.called, reversible.called, measure_z.called], [level == 2] * 3)

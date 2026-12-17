@@ -331,7 +331,8 @@ def _n_qubit(state, density=False):
 
 
 def _bits(state, wires):
-    return tuple(state.ndim - 2 - w for w in wires)
+    # _check_wires accepts NumPy integers. Triton expects Python scalar arguments.
+    return tuple(state.ndim - 2 - int(w) for w in wires)
 
 
 def can_use_triton_tier2_angle(theta, state) -> bool:

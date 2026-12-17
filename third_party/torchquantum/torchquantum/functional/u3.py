@@ -87,27 +87,8 @@ def cu3_matrix(params):
         torch.Tensor: The computed unitary matrix.
 
     """
-    theta = params[:, 0].unsqueeze(dim=-1).type(C_DTYPE)
-    phi = params[:, 1].unsqueeze(dim=-1).type(C_DTYPE)
-    lam = params[:, 2].unsqueeze(dim=-1).type(C_DTYPE)
-
-    co = torch.cos(theta / 2)
-    si = torch.sin(theta / 2)
-
-    matrix = (
-        torch.tensor(
-            [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
-            dtype=C_DTYPE,
-            device=params.device,
-        )
-        .unsqueeze(0)
-        .repeat(phi.shape[0], 1, 1)
-    )
-
-    matrix[:, 2, 2] = co
-    matrix[:, 2, 3] = -si * torch.exp(1j * lam)
-    matrix[:, 3, 2] = si * torch.exp(1j * phi)
-    matrix[:, 3, 3] = co * torch.exp(1j * (phi + lam))
+    matrix = torch.eye(4, dtype=C_DTYPE, device=params.device).repeat(params.shape[0], 1, 1)
+    matrix[:, 2:, 2:] = u3_matrix(params)
 
     return matrix.squeeze(0)
 
