@@ -18,12 +18,15 @@ from bench_3q_bmm import random_density, random_state
 from bench_accuracy_v2 import max_errors, native_density, native_gate, native_reference, run, worst
 
 
-ROTATIONS = ("rx", "ry")
-FIXED = ("pauliz", "s", "sdg", "t", "tdg", "cz", "cs", "csdg", "ccz")
+ROTATIONS = ("rx", "ry", "crx", "cry", "rxx", "ryy", "rzx")
+FIXED = ("hadamard", "paulix", "pauliy", "sx", "sxdg",
+         "pauliz", "s", "sdg", "t", "tdg", "cz", "cs", "csdg", "ccz")
 DIAGONAL = ("rz", "phaseshift", "u1", "rzz", "crz", "cu1")
 PERMUTATIONS = ("cnot", "swap")
 DIRECT = ("cx_sequence", "ry_rz_pair")
-HOTSPOTS = ("ry", "rz", "rx", "cz", "cnot", "swap", "rzz", "MeasureAll", "cx_sequence")
+HOTSPOTS = ("ry", "rz", "rx", "cz", "cnot", "swap", "rzz",
+            "hadamard", "paulix", "pauliy", "sx", "sxdg",
+            "crx", "cry", "rxx", "ryy", "rzx", "MeasureAll", "cx_sequence")
 LAYER_SIZES = ((4, 256), (8, 256), (10, 256), (12, 256), (14, 64),
                (14, 256), (16, 64), (18, 16), (19, 16))
 
@@ -31,7 +34,7 @@ LAYER_SIZES = ((4, 256), (8, 256), (10, 256), (12, 256), (14, 64),
 def gate_wires(name, n):
     if name == "ccz":
         return [n - 1, 0, 1]
-    if name in ("cz", "cs", "csdg", "rzz", "crz", "cu1", *PERMUTATIONS):
+    if name in ("cz", "cs", "csdg", "rzz", "crz", "cu1", "crx", "cry", "rxx", "ryy", "rzx", *PERMUTATIONS):
         return [n - 1, 0]
     return [n // 2]
 
