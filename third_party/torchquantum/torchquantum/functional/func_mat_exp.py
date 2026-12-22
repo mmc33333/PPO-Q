@@ -61,7 +61,11 @@ def matrix_exp(
     if isinstance(params, np.ndarray):
         params = torch.from_numpy(params)
 
-    mat = torch.matrix_exp(params)
+    # Apply the exponential to the small input matrix, not the global state.
+    if params.is_cuda and params.is_complex():
+        mat = torch.matrix_exp(params.cpu()).to(params.device)
+    else:
+        mat = torch.matrix_exp(params)
 
     name = "qubitunitaryfast"
 
@@ -69,4 +73,6 @@ def matrix_exp(
         q_device=qdev,
         wires=wires,
         params=mat,
+        inverse=inverse,
+        comp_method=comp_method,
     )

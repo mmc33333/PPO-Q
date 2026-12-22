@@ -229,6 +229,17 @@ class StateEncoder(Encoder, metaclass=ABCMeta):
 
         # normalize the input
         x = x / (torch.sqrt((x.abs() ** 2).sum(dim=-1))).unsqueeze(-1)
+        if getattr(qdev, "_sp", None) is not None:
+            from ..distributed.communication import replicate
+            if x.size(1) > (1 << qdev.n_wires):
+                raise ValueError("Input is wider than the state")
+            device = qdev._buffers["states"].device
+            x = replicate([x], device).get(id(x), x).to(device=device, dtype=C_DTYPE)
+            width = 1 << qdev.local_n_wires
+            start = qdev._sp.link.rank * width
+            part = x[:, start:start + width]
+            qdev.set_states(torch.nn.functional.pad(part, (0, width - part.size(1))))
+            return
         state = torch.cat(
             (
                 x,

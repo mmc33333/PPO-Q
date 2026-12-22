@@ -45,6 +45,7 @@ class NoiseDevice(_PendingStateDevice):
         device: Union[torch.device, str] = "cpu",
         record_op: bool = False,
         *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None,
+        distributed: bool = False,
     ):
         """A quantum device that support the density matrix simulation
         Args:
@@ -52,6 +53,7 @@ class NoiseDevice(_PendingStateDevice):
             device_name: name of the quantum device
             bsz: batch size of the quantum state
             device: which classical computing device to use, 'cpu' or 'cuda'
+            distributed: shard the row-major density tensor over an initialized default group.
             record_op: whether to record the operations on the quantum device and then
                 they can be used to construct a static computation graph
         """
@@ -68,9 +70,17 @@ class NoiseDevice(_PendingStateDevice):
         self.bsz = bsz
         self.device = device
 
-        _density = torch.zeros(2 ** (2 * self.n_wires), dtype=C_DTYPE)
-        _density[0] = 1 + 0j
-        _density = torch.reshape(_density, [2] * (2 * self.n_wires))
+        if not isinstance(distributed, bool):
+            raise TypeError("distributed must be a bool")
+        self.distributed = distributed
+        if distributed:
+            from ..distributed.engine import Shards
+            self._sp = Shards(self, density=True)
+        dims = self._sp.local if distributed else 2 * n_wires
+        _density = torch.zeros(1 << dims, dtype=C_DTYPE, device=device if distributed else None)
+        if not distributed or self._sp.link.rank == 0:
+            _density[0] = 1 + 0j
+        _density = torch.reshape(_density, [2] * dims)
         self._dims = 2 * self.n_wires
         self.register_buffer("density", _density)
 
@@ -101,12 +111,19 @@ class NoiseDevice(_PendingStateDevice):
     '''
     def get_probs_1d(self):
         """Return the states in a 1d tensor."""
+        if self.distributed:
+            from ..distributed.readout import _diagonal
+            return _diagonal(self)[0]
         bsz = self.densities.shape[0]
         densities2d=torch.reshape(self.densities, [bsz, 2**self.n_wires,2**self.n_wires])
         return torch.diagonal(densities2d, offset=0, dim1=1, dim2=2)
 
     def get_prob_1d(self):
         """Return the state in a 1d tensor."""
+        if self.distributed:
+            stride = (1 << self.n_wires) + 1
+            offset = (-self._sp.link.rank * self.density.numel()) % stride
+            return self.density.flatten()[offset::stride].real
         density2d=torch.reshape(self.density, [2**self.n_wires,2**self.n_wires])
         return torch.diagonal(density2d, offset=0, dim1=0, dim2=1)
 

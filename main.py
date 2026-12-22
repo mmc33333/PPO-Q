@@ -7,6 +7,9 @@ def main():
     parser.add_argument("config", nargs="?", default="CartPole", help="Preset name from config/")
     parser.add_argument("--seed", type=int, help="Override the preset's base seed")
     parser.add_argument("--max-train-steps", type=int, help="Global interaction budget, rounded down to full rollouts")
+    parser.add_argument("--fused-adam", action="store_true", help="Use PyTorch's optional fused Adam implementation")
+    parser.add_argument("--state-parallel", action="store_true",
+                        help="Shard each quantum state over the torchrun group. Default: single device or DDP")
     parser.add_argument("--output-dir", default=".", help="Parent directory for runs/ and weights/")
     cli = parser.parse_args()
 
@@ -21,6 +24,8 @@ def main():
         args.seed = cli.seed
     if cli.max_train_steps is not None:
         args.max_train_steps = cli.max_train_steps
+    args.fused_adam = cli.fused_adam
+    args.state_parallel = cli.state_parallel
 
     with training_runtime() as runtime:
         from model.trainer import trainer

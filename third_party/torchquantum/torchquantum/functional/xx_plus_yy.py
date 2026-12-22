@@ -32,47 +32,15 @@ def xxplusyy_matrix(params):
     co = torch.cos(theta / 2)
     si = torch.sin(theta / 2)
 
-    return torch.stack(
-        [
-            torch.cat(
-                [
-                    torch.tensor([[1]]),
-                    torch.tensor([[0]]),
-                    torch.tensor([[0]]),
-                    torch.tensor([[0]]),
-                ],
-                dim=-1,
-            ),
-            torch.cat(
-                [
-                    torch.tensor([[0]]),
-                    co,
-                    (-1j * si * torch.exp(1j * beta)),
-                    torch.tensor([[0]]),
-                ],
-                dim=-1,
-            ),
-            torch.cat(
-                [
-                    torch.tensor([[0]]),
-                    (-1j * si * torch.exp(-1j * beta)),
-                    co,
-                    torch.tensor([[0]]),
-                ],
-                dim=-1,
-            ),
-            torch.cat(
-                [
-                    torch.tensor([[0]]),
-                    torch.tensor([[0]]),
-                    torch.tensor([[0]]),
-                    torch.tensor([[1]]),
-                ],
-                dim=-1,
-            ),
-        ],
-        dim=-2,
-    ).squeeze(0)
+    z, o = torch.zeros_like(co), torch.ones_like(co)
+    a = -1j * si * torch.exp(1j * beta)
+    b = -1j * si * torch.exp(-1j * beta)
+    return torch.stack([
+        torch.cat([o, z, z, z], dim=-1),
+        torch.cat([z, co, a, z], dim=-1),
+        torch.cat([z, b, co, z], dim=-1),
+        torch.cat([z, z, z, o], dim=-1),
+    ], dim=-2).squeeze(0)
 
 
 _xxplusyy_mat_dict = {

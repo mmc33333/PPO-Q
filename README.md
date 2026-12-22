@@ -46,6 +46,13 @@ otherwise CPU. For the PPU fusion comparison set `TQ_COMPLEX_BACKEND=triton`,
 `TQ_TRITON_TIER2=1`, `TQ_TRITON_FUSION=1` and `TQ_MEMORY_MODE=none` for
 both runs. Fusion is optional and off by default.
 
+The optional `--fused-adam` flag on `main.py` and `bench_distributed.py`
+selects PyTorch's fused Adam for both networks. It is independent of
+TorchQuantum gate fusion. For a fair card-count comparison use the same
+flag on both runs. The default leaves Adam's backend selection to PyTorch.
+Fused Adam can change floating-point rounding and the sampled trajectory.
+It requires a compatible PyTorch build and device.
+
 All YAML sizes are global except `n_steps`, which counts steps per environment.
 Only complete rollouts fit in the interaction budget. Each mini-batch updates
 both networks once, including a shorter final mini-batch when present.
@@ -63,8 +70,14 @@ both networks once, including a shorter final mini-batch when present.
   updates share only advantages for normalization. For multiple mini-batches,
   workers gather the detached rollout fields once, apply the same global
   permutation per epoch, then train on disjoint slices of each mini-batch.
-  This replicates the compact rollout data. Each sample's quantum state stays
-  on one device. DDP averages gradients before clipping and Adam.
+  For evenly sized DDP mini-batches the trainer prepares one epoch at a
+  time. Each row is normalized over its own global mini-batch, then split
+  across workers. Smaller final batches keep the per-batch implementation.
+  This replicates the compact rollout data and uses a local copy of the
+  shuffled epoch. Each sample's quantum state stays on one device. Gradients
+  share storage with DDP reduction buckets and are averaged before clipping
+  and Adam. Keep gradients compatible with bucket views (avoid in-place
+  `grad.detach_()`).
 - Rank zero writes TensorBoard events, `PPO_actor.pt`, `PPO_critic.pt` and
   `training.json`. The last file includes global steps, updates, throughput,
   peak allocated memory per worker and the final replica difference. Existing
@@ -88,7 +101,102 @@ For end-to-end comparisons use `main.py`, whose training loop avoids the
 benchmark's per-phase synchronization. The timer excludes process startup,
 environment creation and checkpoint I/O.
 
-#### Description of Configuration Parameters
+### Shard a single quantum state across devices
+
+Use `distributed=True` on a TorchQuantum device or a `PQCLayer` to split
+**each** state. This flag defaults to `False`. It is independent of
+`triton_level`, `fusion`, `max_fusion_gates` and `memory_mode`. The existing
+configuration precedence is unchanged.
+
+Single-device and sharded execution share the Triton parameter-gradient
+reduction in `functional/triton_reduction.py`. For angle and matrix kernels,
+up to 256 contributing programs per output scalar use direct FP32 atomic
+adds. Larger grids write partial sums and reduce them on the same device.
+Small fused tapes group updates by shared slot and account for repeated
+uses. The threshold is a heuristic and needs no configuration. The sharding
+scheduler still handles cross-device exchanges and gradient synchronization.
+Run `python -m unittest -v test_angle_reduction` on a Triton-capable device
+to check both paths.
+
+Run [the three-wire demo](demo_state_parallel.py) from the project root.
+It prints each worker's amplitudes and checks the final measurement and
+its gradient against the exact solution.
+
+```bash
+python demo_state_parallel.py --cpu-pair
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 demo_state_parallel.py
+```
+
+The application owns the default process group. The PPO-Q helper binds each
+worker to its local device and initializes Gloo on CPU or NCCL on CUDA/PPU.
+Applications that already initialize `torch.distributed` can use their own
+process group setup and device binding.
+
+```python
+from model.distributed import training_runtime
+
+with training_runtime() as rt:
+    import torch
+    import torchquantum as tq
+
+    q = tq.QuantumDevice(n_wires=3, bsz=1, device=rt.device,
+                         distributed=True, memory_mode="adjoint",
+                         triton_level=2, fusion=True)
+    theta = torch.tensor([0.6], device=rt.device, requires_grad=True)
+    q.ry(0, theta)
+    q.cnot([0, 2])
+    z = tq.MeasureAll(tq.PauliZ)(q)  # [1, 3] on every rank
+    z[0, 2].backward()
+    if rt.primary:
+        print(z, theta.grad)  # <Z2> = cos(theta), gradient = -sin(theta)
+```
+
+For PPO, use `--state-parallel` with 2, 4 or 8 processes on the tested node.
+Omitting the flag keeps the usual single-device or DDP behavior. Each launch
+uses the entire group for one method. Rank zero steps all environments and
+shares observations and rollout data. All ranks process the same mini-batches
+and update identical policies. Quantum parameter gradients are summed once.
+The DDP divisibility rules above apply only to data parallelism.
+
+```bash
+export TQ_COMPLEX_BACKEND=triton TQ_TRITON_TIER2=1 TQ_TRITON_FUSION=1 TQ_MEMORY_MODE=adjoint
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 main.py CartPole \
+    --state-parallel --max-train-steps 512 --output-dir bench_results/state_smoke
+
+# CPU verification with two Gloo processes, also supported on Windows
+python test_state_parallel.py --workers 2
+
+# PPU checks and a comparison using the same scheduler on one and two cards
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 test_state_parallel.py
+CUDA_VISIBLE_DEVICES=0 python bench_state_parallel.py --one-shard --cases 20x16 \
+    --modes adjoint --buffers 8 --jsonl bench_single.jsonl
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 bench_state_parallel.py \
+    --cases 20x16 --modes adjoint --buffers 8 --jsonl bench_pair.jsonl
+```
+
+- Use a power-of-two process count with at most one rank per amplitude.
+  Run the same gates, measurements, state reads and backward passes in the
+  same order, with matching inputs, weights and scalar loss on every rank.
+  Only output and file I/O should be rank-specific. Avoid DDP wrapping the
+  same shard group or multiplying the loss by the group size.
+- `q.states` and `q.get_states_1d()` restore logical order and expose this
+  rank's contiguous slice. `q.set_states` accepts a local slice or a replicated
+  full input. Use slices for large states. `NoiseDevice` shards a row-major
+  density tensor. Sampled histograms above 16 qubits omit zero counts.
+- Local gates reuse the configured backend. Gates that mix rank bits exchange
+  data with peers. Diagonal gates and fixed rank controls can use the rank
+  directly. Arbitrary user-supplied matrices still require memory for the matrix.
+  Both `checkpoint` and `adjoint` remain available. Some operations, including
+  non-unitary boundaries and streamed matrices, use ordinary autograd.
+  Density evolution uses checkpointing for adjoint mode.
+- The default state is `complex64` (8 bytes per amplitude). A pure-state
+  shard costs `8 * batch_size * 2**n_wires / world_size` bytes, before
+  differentiation, temporaries, allocator caching and communication.
+  Check free memory on every card. The benchmark's `--reserve` and
+  `--buffers` help limit memory usage. Omit `--one-shard` on one device to
+  benchmark the original single-device path.
+
+### Description of Configuration Parameters
 
 | Parameter         | Description                                                  | Example Value    |
 | ----------------- | ------------------------------------------------------------ | ---------------- |

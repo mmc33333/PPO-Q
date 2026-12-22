@@ -25,9 +25,7 @@ def globalphase_matrix(params):
     """
     phase = params.type(C_DTYPE)
     exp = torch.exp(1j * phase)
-    matrix = torch.tensor([[exp]], dtype=C_DTYPE, device=params.device)
-
-    return matrix
+    return exp.reshape(-1, 1, 1).squeeze(0)
 
 
 _globalphase_mat_dict = {

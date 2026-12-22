@@ -26,7 +26,7 @@ def singleexcitation_matrix(params):
         torch.Tensor: The computed unitary matrix.
 
     """
-    theta = params.type(C_DTYPE)
+    theta = params.reshape(-1).type(C_DTYPE)
     co = torch.cos(theta / 2)
     si = torch.sin(theta / 2)
 
@@ -85,7 +85,7 @@ def singleexcitation(
 
     """
     name = "singleexcitation"
-    mat = mat_dict[name]
+    mat = _singleexcitation_mat_dict[name]
     gate_wrapper(
         name=name,
         mat=mat,

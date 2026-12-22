@@ -80,10 +80,29 @@ def qubitunitarystrict_matrix(params):
         torch.Tensor: The computed unitary matrix.
 
     """
-    params.squeeze(0)
-    mat = params
-    U, Sigma, V = torch.svd(mat)
-    return U.matmul(V)
+    # Work on the small gate, never on the state. The PPU lacks complex
+    # batched GEMM and SVD. Keep a differentiable copy back to the device.
+    return _Polar.apply(params.cpu()).to(params.device).squeeze(0)
+
+
+class _Polar(torch.autograd.Function):
+    """Unitary polar factor. Its derivative is well-defined at repeated
+    positive singular values (notably at an already unitary matrix)."""
+
+    @staticmethod
+    def forward(ctx, matrix):
+        u, s, vh = torch.linalg.svd(matrix, full_matrices=False)
+        ctx.save_for_backward(u, s, vh)
+        return u @ vh
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        u, s, vh = ctx.saved_tensors
+        g = u.mH @ grad @ vh.mH
+        denom = s.unsqueeze(-1) + s.unsqueeze(-2)
+        skew = (g - g.mH) / denom.clamp_min(torch.finfo(s.dtype).eps)
+        return u @ skew @ vh
 
 
 _qubitunitary_mat_dict = {

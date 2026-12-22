@@ -40,6 +40,8 @@ class _PendingStateDevice(nn.Module):
 
     def __init__(self):
         super().__init__()
+        self.distributed = False
+        self._sp = None
         self.__dict__["_tq_fusion_buf"] = None
         self.__dict__["_tq_pending_flush"] = None
         self.__dict__["_tq_flushing"] = False
@@ -82,6 +84,8 @@ class _PendingStateDevice(nn.Module):
             self.__dict__["_tq_flushing"] = False
 
     def discard_pending(self):
+        if self._sp is not None:
+            self._sp.clear()
         self.__dict__["_tq_fusion_buf"] = None
         self.__dict__["_tq_pending_flush"] = None
 
@@ -109,6 +113,7 @@ class QuantumDevice(_PendingStateDevice):
         device: Union[torch.device, str] = "cpu",
         record_op: bool = False,
         *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None,
+        distributed: bool = False,
     ):
         """A quantum device that contains the quantum state vector.
         Args:
@@ -116,6 +121,8 @@ class QuantumDevice(_PendingStateDevice):
             device_name: name of the quantum device
             bsz: batch size of the quantum state
             device: which classical computing device to use, 'cpu' or 'cuda'
+            distributed: shard amplitudes across an initialized default group.
+                Each rank runs the same circuit and reads only its local states.
             record_op: whether to record the operations on the quantum device and then
                 they can be used to construct a static computation graph
         """
@@ -132,16 +139,41 @@ class QuantumDevice(_PendingStateDevice):
         self.bsz = bsz
         self.device = device
 
-        _state = torch.zeros(2**self.n_wires, dtype=C_DTYPE)
-        _state[0] = 1 + 0j  # type: ignore
-        _state = torch.reshape(_state, [2] * self.n_wires).to(self.device)
-        self.register_buffer("state", _state)
-
-        repeat_times = [bsz] + [1] * len(self.state.shape)  # type: ignore
-        self.register_buffer("states", self.state.repeat(*repeat_times))
+        if not isinstance(distributed, bool):
+            raise TypeError("distributed must be a bool")
+        self.distributed = distributed
+        if distributed:
+            from ..distributed.engine import Shards
+            self._sp = Shards(self)
+        self.local_n_wires = self._sp.local if distributed else n_wires
+        if distributed:
+            # A second persistent zero-state template costs an entire extra
+            # shard when bsz=1. Materialize that template only on explicit use.
+            self.register_buffer("state", None)
+            self.register_buffer("states", self._zero_shard(bsz, self.device))
+            self._sp.mark_zero(self._buffers["states"])
+        else:
+            _state = torch.zeros(2**self.n_wires, dtype=C_DTYPE)
+            _state[0] = 1 + 0j
+            _state = torch.reshape(_state, [2] * self.n_wires).to(self.device)
+            self.register_buffer("state", _state)
+            self.register_buffer("states", self.state.repeat(bsz, *([1] * self.n_wires)))
 
         self.record_op = record_op
         self.op_history = []
+
+    def _zero_shard(self, bsz, device):
+        local = torch.zeros((bsz, 1 << self.local_n_wires), dtype=C_DTYPE, device=device)
+        if self._sp.link.rank == 0:
+            local[:, 0] = 1
+        return local.reshape([bsz] + [2] * self.local_n_wires)
+
+    def __getattr__(self, name):
+        if name == "state" and self.__dict__.get("distributed", False):
+            buffers = self.__dict__.get("_buffers", {})
+            if "states" in buffers and buffers.get("state") is None:
+                return self._zero_shard(1, buffers["states"].device)[0]
+        return super().__getattr__(name)
 
     def _get_raw_states(self):
         return self._buffers["states"]
@@ -155,15 +187,31 @@ class QuantumDevice(_PendingStateDevice):
 
     def clone_states(self, existing_states: torch.Tensor):
         """Clone the states of the quantum device."""
+        if self.distributed:
+            return self.set_states(existing_states.clone())
         self.states = existing_states.clone()
 
     def set_states(self, states: torch.Tensor):
         """Set the states of the quantum device. The states are represented"""
         bsz = states.shape[0]
-        self.states = torch.reshape(states, [bsz] + [2] * self.n_wires)
+        if self.distributed:
+            if states.numel() not in (bsz * (1 << self.n_wires), bsz * (1 << self.local_n_wires)):
+                raise ValueError("Expected a local state shard or a full batched state")
+            if states.numel() == bsz * (1 << self.n_wires):
+                from ..distributed.communication import replicate
+                full = replicate([states], self._buffers["states"].device).get(id(states), states)
+                states = full.reshape(bsz, self._sp.link.size, -1)[:, self._sp.link.rank].clone()
+            self.bsz = bsz
+            states = states.to(self._buffers["states"].device)
+        self.states = torch.reshape(states, [bsz] + [2] * self.local_n_wires)
 
     def reset_states(self, bsz: int):
         """Reset the States of the quantum device"""
+        self.bsz = bsz
+        if self.distributed:
+            self.states = self._zero_shard(bsz, self._buffers["states"].device)
+            self._sp.mark_zero(self._buffers["states"])
+            return
         repeat_times = [bsz] + [1] * len(self.state.shape)
         self.states = self.state.repeat(*repeat_times).to(self.state.device)
 
@@ -171,6 +219,14 @@ class QuantumDevice(_PendingStateDevice):
         """Make the states as the identity matrix, one dim is the batch
         dim. Useful for verification.
         """
+        if self.distributed:
+            self.bsz = 1 << self.n_wires
+            width = 1 << self.local_n_wires
+            ids = torch.arange(width, device=self._buffers["states"].device)
+            x = self._buffers["states"].new_zeros(self.bsz, width)
+            x[ids + self._sp.link.rank * width, ids] = 1
+            self.set_states(x)
+            return
         self.states = torch.eye(
             2**self.n_wires, device=self.state.device, dtype=C_DTYPE
         ).reshape([2**self.n_wires] + [2] * self.n_wires)
@@ -180,6 +236,9 @@ class QuantumDevice(_PendingStateDevice):
         batch dim. Useful for verification.
         """
         energy = np.sqrt(1 / (2**self.n_wires) / 2)
+        if self.distributed:
+            self.set_states(self._buffers["states"].new_full((bsz, 1 << self.local_n_wires), energy + energy * 1j))
+            return
         all_eq_state = torch.ones(2**self.n_wires, dtype=C_DTYPE) * (
             energy + energy * 1j
         )
@@ -188,13 +247,13 @@ class QuantumDevice(_PendingStateDevice):
         self.states = all_eq_state.repeat(*repeat_times).to(self.state.device)
 
     def get_states_1d(self):
-        """Return the states in a 1d tensor."""
+        """Flatten each batch item. Distributed devices return the contiguous rank slice."""
         bsz = self.states.shape[0]
-        return torch.reshape(self.states, [bsz, 2**self.n_wires])
+        return torch.reshape(self.states, [bsz, 2**self.local_n_wires])
 
     def get_state_1d(self):
         """Return the state in a 1d tensor."""
-        return torch.reshape(self.state, [2**self.n_wires])
+        return torch.reshape(self.state, [2**self.local_n_wires])
 
     @property
     def name(self):

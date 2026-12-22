@@ -32,47 +32,15 @@ def xxminyy_matrix(params):
     co = torch.cos(theta / 2)
     si = torch.sin(theta / 2)
 
-    return torch.stack(
-        [
-            torch.cat(
-                [
-                    co,
-                    torch.tensor([[0]]),
-                    torch.tensor([[0]]),
-                    (-1j * si * torch.exp(-1j * beta)),
-                ],
-                dim=-1,
-            ),
-            torch.cat(
-                [
-                    torch.tensor([[0]]),
-                    torch.tensor([[1]]),
-                    torch.tensor([[0]]),
-                    torch.tensor([[0]]),
-                ],
-                dim=-1,
-            ),
-            torch.cat(
-                [
-                    torch.tensor([[0]]),
-                    torch.tensor([[0]]),
-                    torch.tensor([[1]]),
-                    torch.tensor([[0]]),
-                ],
-                dim=-1,
-            ),
-            torch.cat(
-                [
-                    (-1j * si * torch.exp(1j * beta)),
-                    torch.tensor([[0]]),
-                    torch.tensor([[0]]),
-                    co,
-                ],
-                dim=-1,
-            ),
-        ],
-        dim=-2,
-    ).squeeze(0)
+    z, o = torch.zeros_like(co), torch.ones_like(co)
+    a = -1j * si * torch.exp(1j * beta)
+    b = -1j * si * torch.exp(-1j * beta)
+    return torch.stack([
+        torch.cat([co, z, z, b], dim=-1),
+        torch.cat([z, o, z, z], dim=-1),
+        torch.cat([z, z, o, z], dim=-1),
+        torch.cat([a, z, z, co], dim=-1),
+    ], dim=-2).squeeze(0)
 
 
 _xxminyy_mat_dict = {

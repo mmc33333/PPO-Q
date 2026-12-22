@@ -10,12 +10,13 @@ from typing import NamedTuple
 import gymnasium as gym
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributions import Beta, Categorical
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
-from model.distributed import training_runtime
+from model.distributed import Runtime, training_runtime
 from model.models import ActorCritic, ContinuousActor, Critic, DiscreteActor
 from model.utils import TrainingLayout, gen_seeds, make_env
 
@@ -42,9 +43,26 @@ class PPO:
                                 input_dim=args.state_dim, output_dim=args.action_dim,
                                 ini_method=args.ini_method).to(self.device)
         self.critic = Critic(args.state_dim, [64, 64], nn.Tanh).to(self.device)
-        self.model = runtime.wrap(ActorCritic(self.actor, self.critic))
-        self.optimizer_actor = torch.optim.Adam(self.actor.parameters(), lr=args.lr_a, eps=1e-5)
-        self.optimizer_critic = torch.optim.Adam(self.critic.parameters(), lr=args.lr_c, eps=1e-5)
+        self.state_parallel = getattr(args, "state_parallel", False)
+        model = ActorCritic(self.actor, self.critic)
+        if self.state_parallel:
+            # The whole group owns the same samples. Quantum parameter gradients
+            # were summed by the simulator and classical gradients are identical.
+            self.actor.pqc_layer.distributed = True
+            if self.actor.pqc_layer.n_wires < runtime.world_size.bit_length() - 1:
+                raise ValueError("More PPUs than amplitudes in the actor's actual circuit")
+            self.model = model
+            with torch.no_grad():
+                for param in model.parameters():
+                    dist.broadcast(param, src=0)
+        else:
+            self.model = runtime.wrap(model)
+        # The parameter sets are fixed after DDP wrapping. Reuse them for clipping.
+        self.actor_params = tuple(self.actor.parameters())
+        self.critic_params = tuple(self.critic.parameters())
+        adam = {"fused": True} if getattr(args, "fused_adam", False) else {}
+        self.optimizer_actor = torch.optim.Adam(self.actor_params, lr=args.lr_a, eps=1e-5, **adam)
+        self.optimizer_critic = torch.optim.Adam(self.critic_params, lr=args.lr_c, eps=1e-5, **adam)
 
     def _distribution(self, policy):
         return Beta(*policy) if self.is_continuous else Categorical(probs=policy)
@@ -89,9 +107,9 @@ class PPO:
         with measure("backward_including_ddp"):
             loss.backward()
         with measure("clip_adam"):
-            # DDP has averaged gradients by this point. Keep the original two norms.
-            nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
-            nn.utils.clip_grad_norm_(self.critic.parameters(), 0.5)
+            # Required gradient communication has completed before clipping.
+            nn.utils.clip_grad_norm_(self.actor_params, 0.5)
+            nn.utils.clip_grad_norm_(self.critic_params, 0.5)
             self.optimizer_actor.step()
             self.optimizer_critic.step()
 
@@ -117,6 +135,8 @@ def collect_rollout(agent, envs, state, args, layout, runtime):
 
     for step in range(args.n_steps):
         states[step].copy_(torch.as_tensor(state))
+        if getattr(agent, "state_parallel", False):
+            dist.broadcast(states[step], src=0)
         action, log_prob, value = agent.interact_with_env(states[step])
         actions[step], log_probs[step], values[step] = action, log_prob, value
         env_action = action.cpu().numpy()
@@ -141,6 +161,29 @@ def collect_rollout(agent, envs, state, args, layout, runtime):
     return (states, actions, log_probs, rewards, values, dones, last_value), state, episodes
 
 
+@torch.no_grad()
+def _sample_shard(agent, args, layout):
+    """Workers join exactly one quantum actor call per environment step."""
+    obs = torch.empty((layout.num_envs, args.state_dim), device=agent.device)
+    for _ in range(args.n_steps):
+        dist.broadcast(obs, src=0)
+        agent.actor(obs)
+
+
+def _share_experience(batch, args, runtime):
+    """Broadcast detached PPO training data once per rollout, before shuffling."""
+    widths = (args.state_dim, args.action_dim if args.is_continuous else 1, 1, 1, 1)
+    if runtime.primary:
+        packed = torch.cat([x.reshape(args.batch_size, -1).float() for x in batch], 1)
+    else:
+        packed = torch.empty((args.batch_size, sum(widths)), device=runtime.device)
+    dist.broadcast(packed, src=0)
+    states, actions, old_log_probs, advantages, targets = packed.split(widths, dim=1)
+    if not args.is_continuous:
+        actions = actions.flatten().long()
+    return Batch(states, actions, old_log_probs, advantages, targets)
+
+
 def compute_gae(rollout, gamma, lamda):
     states, actions, log_probs, rewards, values, dones, next_value = rollout
     advantages = torch.empty_like(rewards)
@@ -158,6 +201,23 @@ def compute_gae(rollout, gamma, lamda):
 def standardize(advantages):
     # Use the sample standard deviation (correction=1), as in the original PPO.
     return (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+
+def _even_ddp_minibatches(batch, order, size, runtime):
+    """Prepare one shuffled epoch at once, keeping global statistics per row."""
+    # Each row is one global mini-batch. Only the advantages need the full row.
+    rows = order.view(-1, size)
+    adv = batch.advantages.index_select(0, order).unflatten(0, (-1, size))
+    adv = (adv - adv.mean(1, keepdim=True)) / (adv.std(1, keepdim=True) + 1e-8)
+    rank, world = runtime.rank, runtime.world_size
+    local_ids = rows.chunk(world, dim=1)[rank].reshape(-1)
+    local_adv = adv.chunk(world, dim=1)[rank].unbind(0)
+
+    def select(field):
+        return field.index_select(0, local_ids).split(size // world)
+
+    yield from map(Batch, select(batch.states), select(batch.actions),
+                   select(batch.old_log_probs), local_adv, select(batch.targets))
 
 
 def minibatches(batch, args, layout, runtime, generator):
@@ -185,6 +245,10 @@ def minibatches(batch, args, layout, runtime, generator):
 
     for _ in range(args.K_epochs):
         order = torch.randperm(args.batch_size, generator=generator).to(runtime.device)
+        if world > 1 and args.batch_size % args.mini_batch_size == 0:
+            yield from _even_ddp_minibatches(batch, order, args.mini_batch_size, runtime)
+            continue
+        # Preserve the original single-device path and any shorter final batch.
         for idx in order.split(args.mini_batch_size):
             advantages = standardize(batch.advantages[idx])
             if world > 1:
@@ -230,7 +294,11 @@ def trainer(args, runtime=None, *, output_dir=".", measure=nullcontext, warmup=0
     if runtime is None:
         with training_runtime() as runtime:
             return trainer(args, runtime, output_dir=output_dir, measure=measure, warmup=warmup)
-    layout = TrainingLayout.from_args(args, runtime.world_size)
+    sp = getattr(args, "state_parallel", False)
+    if sp and (runtime.world_size < 2 or runtime.world_size & (runtime.world_size - 1)):
+        raise ValueError("--state-parallel needs a power-of-two torchrun group with at least two ranks")
+    data = Runtime(runtime.device) if sp else runtime
+    layout = TrainingLayout.from_args(args, data.world_size)
     if not 0 <= warmup < layout.iterations:
         raise ValueError("warmup must leave at least one iteration to measure")
     device = runtime.device
@@ -238,21 +306,29 @@ def trainer(args, runtime=None, *, output_dir=".", measure=nullcontext, warmup=0
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
 
-    seeds = gen_seeds(args, runtime.rank, runtime.world_size)
+    seeds = gen_seeds(args, data.rank, data.world_size)
     run_name = f"env_{args.env_name}_{datetime.now():%Y%m%d_%H%M%S_%f}"
     logger.info("rank=%s/%s device=%s env=%s env_seeds=%s local_batch=%s local_mini_batch=%s",
                 runtime.rank, runtime.world_size, device, args.env_name, seeds,
                 layout.batch_size, layout.mini_batch_size)
     with ExitStack() as stack:
-        envs = make_vector_env(args, seeds)
-        stack.callback(envs.close)
+        envs = None
+        if not sp or runtime.primary:
+            envs = make_vector_env(args, seeds)
+            stack.callback(envs.close)
         writer = None
         if runtime.primary:
             writer = SummaryWriter(str(Path(output_dir) / "runs" / run_name))
             stack.callback(writer.close)
-        args.state_dim = envs.single_observation_space.shape[0]
-        args.action_dim = (envs.single_action_space.shape[0] if args.is_continuous
-                           else envs.single_action_space.n)
+        if envs is not None:
+            args.state_dim = envs.single_observation_space.shape[0]
+            args.action_dim = (envs.single_action_space.shape[0] if args.is_continuous
+                               else envs.single_action_space.n)
+        if sp:
+            dims = (torch.tensor([args.state_dim, args.action_dim], device=device, dtype=torch.long)
+                    if runtime.primary else torch.empty(2, device=device, dtype=torch.long))
+            dist.broadcast(dims, src=0)
+            args.state_dim, args.action_dim = dims.tolist()
         np.random.seed(args.seed)
         torch.manual_seed(args.seed)
         agent = PPO(args, runtime)
@@ -263,7 +339,7 @@ def trainer(args, runtime=None, *, output_dir=".", measure=nullcontext, warmup=0
             np.random.seed(args.seed + runtime.rank)
             torch.manual_seed(args.seed + runtime.rank)
 
-        state, _ = envs.reset(seed=seeds)
+        state = envs.reset(seed=seeds)[0] if envs is not None else None
         returns = []
         updates = 0
         for iteration in tqdm(range(layout.iterations), disable=not runtime.primary):
@@ -275,11 +351,17 @@ def trainer(args, runtime=None, *, output_dir=".", measure=nullcontext, warmup=0
                 start = time.perf_counter()
             timer = measure if iteration >= warmup else nullcontext
             with timer("sampling"):
-                rollout, state, episodes = collect_rollout(agent, envs, state, args, layout, runtime)
+                if envs is None:
+                    _sample_shard(agent, args, layout)
+                    rollout, episodes = None, []
+                else:
+                    rollout, state, episodes = collect_rollout(agent, envs, state, args, layout, runtime)
             with timer("gae"):
-                batch = compute_gae(rollout, args.gamma, args.lamda)
+                batch = compute_gae(rollout, args.gamma, args.lamda) if rollout is not None else None
+                if sp:
+                    batch = _share_experience(batch, args, runtime)
 
-            episodes = runtime.gather_episodes(episodes)
+            episodes = data.gather_episodes(episodes)
             if runtime.primary:
                 for step, reward, length in episodes:
                     global_step = iteration * args.batch_size + step * args.num_envs
@@ -288,7 +370,7 @@ def trainer(args, runtime=None, *, output_dir=".", measure=nullcontext, warmup=0
                     returns.append(reward)
 
             with timer("ppo_update"):
-                for mini in minibatches(batch, args, layout, runtime, generator):
+                for mini in minibatches(batch, args, layout, data, generator):
                     agent.update(mini, timer)
                     updates += 1
             agent.decay(args, 1 - iteration / layout.iterations)
@@ -304,10 +386,14 @@ def trainer(args, runtime=None, *, output_dir=".", measure=nullcontext, warmup=0
                        device=str(device), world_size=runtime.world_size, steps=steps,
                        iterations=layout.iterations, updates=updates, batch_size=args.batch_size,
                        mini_batch_size=args.mini_batch_size, epochs=args.K_epochs,
+                       fused_adam=getattr(args, "fused_adam", False),
                        num_envs=args.num_envs, n_steps=args.n_steps, local_batch_size=layout.batch_size,
                        replica_max_abs_diff=replica_error,
                        warmup=warmup, elapsed_s=elapsed, steps_per_s=(steps - warmup * args.batch_size) / elapsed,
                        peak_memory_mib=[item[1].item() for item in timings])
+        if sp:
+            summary.update(state_parallel_size=runtime.world_size,
+                           n_wires=agent.actor.pqc_layer.n_wires, data_parallel_size=1)
         if runtime.primary:
             summary.update(episodes=len(returns),
                            last20_avg_return=float(np.mean(returns[-20:])) if returns else None,

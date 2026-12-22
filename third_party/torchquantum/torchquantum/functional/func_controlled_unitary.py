@@ -52,6 +52,19 @@ def controlled_unitary(
 
     c_wires = np.array(c_wires)
     t_wires = np.array(t_wires)
+    if getattr(qdev, "_sp", None) is not None:
+        controls = c_wires.reshape(-1).tolist()
+        targets = t_wires.reshape(-1).tolist()
+        width = params.shape[-1]
+        arity = width.bit_length() - 1
+        if (params.ndim not in (2, 3) or params.shape[-2] != width or width < 2
+                or width != (1 << arity) or not targets or len(targets) % arity
+                or len(set(controls + targets)) != len(controls + targets)):
+            raise ValueError("Expected distinct controls and complete target sets for a square qubit matrix")
+        for i in range(0, len(targets), arity):
+            gate_wrapper("_controlled", arity, "bmm", qdev, controls + targets[i:i + arity],
+                         params=params)
+        return
     # self.n_t_wires = op.n_wires
     # assert len(t_wires) == op.n_wires
 
@@ -97,7 +110,7 @@ def controlled_unitary(
     n_wires = n_c_wires + n_t_wires
 
     # compute the new unitary, then permute
-    unitary = torch.tensor(torch.zeros(2**n_wires, 2**n_wires, dtype=C_DTYPE))
+    unitary = torch.zeros(2**n_wires, 2**n_wires, dtype=C_DTYPE, device=orig_u.device)
     for k in range(2**n_wires - 2**n_t_wires):
         unitary[k, k] = 1.0 + 0.0j
 

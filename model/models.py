@@ -410,12 +410,14 @@ class PQCLayer(tq.QuantumModule):
         use_quafu_simulator=True,
         quantum_device="Dongling",
         *, triton_level=None, fusion=None, max_fusion_gates=tq.backend_config._UNSET, memory_mode=None,
+        distributed=False,
     ) -> None:
         super().__init__(triton_level=triton_level, fusion=fusion,
                          max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
         self.n_wires = n_wires
         self.n_blocks = n_blocks
         self.H_layer = H2All(n_wires)
+        self.distributed = distributed
         self.vqc_blocks = tq.QuantumModuleList()
         self.dqc_blocks = tq.QuantumModuleList()
         self.use_quafu = use_quafu
@@ -432,7 +434,8 @@ class PQCLayer(tq.QuantumModule):
 
     def _forward(self, x):
         bsz = x.shape[0]
-        q_dev = tq.QuantumDevice(n_wires=self.n_wires, device=x.device, bsz=bsz)
+        q_dev = tq.QuantumDevice(n_wires=self.n_wires, device=x.device, bsz=bsz,
+                                 distributed=self.distributed)
         self.H_layer(q_dev)
         for vqc_block, dqc_block in zip(self.vqc_blocks, self.dqc_blocks):
             vqc_block(q_dev)

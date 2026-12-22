@@ -161,19 +161,26 @@ def _parameter_vjp(op, psi, param, lam, need_lam, config):
 
 class _AdjointTapeFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, init_state_or_dummy, final_state, ops, config, *params):
+    def forward(ctx, init_state_or_dummy, final_state, ops, config, readout, *params):
         ctx.config = config
         ctx.ops = ops
         ctx.save_for_backward(final_state, *params)
-        return final_state.view_as(final_state)
+        ctx.readout = readout
+        if readout is None:
+            return final_state.view_as(final_state)
+        # A second, compact output allows a distributed measurement to seed
+        # the adjoint locally. Autograd need not retain an incoming gradient
+        # the size of the entire shard throughout the reverse sweep.
+        ctx.set_materialize_grads(False)
+        return final_state.view_as(final_state), *readout(final_state)
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_out):
+    def backward(ctx, grad_out, *readout_grads):
         with activate_config(ctx.config):
             psi, *params = ctx.saved_tensors
             need_input = ctx.needs_input_grad[0]
-            need_params = ctx.needs_input_grad[4:]
+            need_params = ctx.needs_input_grad[5:]
             ops = ctx.ops
             earliest_param_idx = next(
                 (k for k, op in enumerate(ops) if any(need_params[i] for i in op.slots)),
@@ -182,6 +189,16 @@ class _AdjointTapeFunction(torch.autograd.Function):
             earliest_needed_idx = 0 if need_input else earliest_param_idx
             grad_accum = [None] * len(params)
             lam = grad_out
+            if any(g is not None for g in readout_grads):
+                # A user may also read or continue evolving the same state.
+                # Add both contributions when both outputs are consumed.
+                with torch.enable_grad():
+                    x = psi.detach().requires_grad_()
+                    pairs = [(y, g) for y, g in zip(ctx.readout(x), readout_grads) if g is not None]
+                    outputs, grads = zip(*pairs)
+                    seed, = torch.autograd.grad(outputs, x, grads)
+                lam = seed if lam is None else seed.add_(lam)
+                del seed, x, pairs, outputs
             for k in range(len(ops) - 1, earliest_needed_idx - 1, -1):
                 op = ops[k]
                 p = op.parameter(params)
@@ -198,7 +215,7 @@ class _AdjointTapeFunction(torch.autograd.Function):
                             grad = grad.reshape_as(params[slot]).to(params[slot])
                             previous = grad_accum[slot]
                             grad_accum[slot] = grad if previous is None else previous + grad
-            return lam if need_input else None, None, None, None, *grad_accum
+            return lam if need_input else None, None, None, None, None, *grad_accum
 
 
 class _PendingGates:
@@ -230,7 +247,8 @@ class _PendingGates:
                 q_device._set_raw_states(op.apply(state, False, param, config=self.config))
         self.ops.append(op)
 
-    def __call__(self):
+    def __call__(self, readout=None):
+        values = None
         with activate_config(self.config):
             q_device = self.device_ref()
             state = q_device._get_raw_densities() if self.is_density else q_device._get_raw_states()
@@ -242,7 +260,9 @@ class _PendingGates:
                     return
                 init = self.init_state if self.init_state is not None else state.new_empty(0)
                 with torch.inference_mode(False), torch.enable_grad():
-                    state = _AdjointTapeFunction.apply(init, state, ops, self.config, *self.params)
+                    state = _AdjointTapeFunction.apply(init, state, ops, self.config, readout, *self.params)
+                    if readout is not None:
+                        state, *values = state
             elif state.requires_grad or need_params:
                 with torch.inference_mode(False), torch.enable_grad():
                     state = _CheckpointSegmentFunction.apply(state, self.is_density, ops, self.config, *self.params)
@@ -253,13 +273,16 @@ class _PendingGates:
                 q_device._set_raw_densities(state)
             else:
                 q_device._set_raw_states(state)
+        return values
 
 
 _NONUNITARY_NAMES = _MATRIX_PARAMS | {"reset"}
 _NONUNITARY_PARTS = ("channel", "noise", "kraus", "damping", "depolarizing")
 
 
-def _reset(q_device, wires, inverse=False):
+def _reset(q_device, wires, inverse=False, n_wires=None):
+    if getattr(q_device, "_sp", None) is not None:
+        return q_device._sp.reset(wires)
     # reset indexes its input in place. Give it writable storage when the
     # public buffer is a checkpoint output or aliases the saved adjoint anchor.
     state = q_device.states

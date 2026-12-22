@@ -45,6 +45,13 @@ def measure(qdev, n_shots=1024, draw_id=None):
     Returns:
         distribution of bitstrings
     """
+    if getattr(qdev, "_sp", None) is not None:
+        from ..distributed.readout import measure as sample
+        result = sample(qdev, n_shots)
+        if draw_id is not None:
+            plt.bar(result[draw_id].keys(), result[draw_id].values())
+            plt.show()
+        return result
     bitstring_candidates = gen_bitstrings(qdev.n_wires)
     if isinstance(qdev, tq.QuantumDevice):
         state_mag = qdev.get_states_1d().abs().detach().cpu().numpy()
@@ -137,8 +144,7 @@ def expval_joint_sampling_grouping(
     expval_all_obs = {}
     for obs_group, obs_elements in groups.items():
         # for each group need to clone a new qdev and its states
-        qdev_clone = tq.QuantumDevice(n_wires=qdev.n_wires, bsz=qdev.bsz, device=qdev.device)
-        qdev_clone.clone_states(qdev.states)
+        qdev_clone = _copy_for_measurement(qdev)
 
         for wire in range(n_wires):
             for rotation in pauli_dict[obs_group[wire]]().diagonalizing_gates():
@@ -166,6 +172,15 @@ def expval_joint_sampling_grouping(
             expval_all_obs[obs_element] = torch.tensor(expval_all, dtype=F_DTYPE)
 
     return expval_all_obs
+
+
+def _copy_for_measurement(qdev):
+    if getattr(qdev, "_sp", None) is not None:
+        from ..distributed.readout import copy_device
+        return copy_device(qdev)
+    cloned = tq.QuantumDevice(n_wires=qdev.n_wires, bsz=qdev.bsz, device=qdev.device)
+    cloned.clone_states(qdev.states)
+    return cloned
 
 
 def expval_joint_sampling(
@@ -203,8 +218,7 @@ def expval_joint_sampling(
     iden = op.op_name_dict["i"]
     pauli_dict = {"X": paulix, "Y": pauliy, "Z": pauliz, "I": iden}
 
-    qdev_clone = tq.QuantumDevice(n_wires=qdev.n_wires, bsz=qdev.bsz, device=qdev.device)
-    qdev_clone.clone_states(qdev.states)
+    qdev_clone = _copy_for_measurement(qdev)
 
     observable = observable.upper()
     for wire in range(n_wires):
@@ -259,6 +273,9 @@ def expval_joint_analytical(
     tensor([[-1.0000]])
     """
     # compute the hamiltonian matrix
+    if getattr(qdev, "_sp", None) is not None:
+        from ..distributed.readout import joint
+        return joint(qdev, observable)
     paulix = mat_dict["paulix"]
     pauliy = mat_dict["pauliy"]
     pauliz = mat_dict["pauliz"]
@@ -303,6 +320,9 @@ def expval(
         wires = [wires]
         observables = [observables]
 
+    if getattr(qdev, "_sp", None) is not None:
+        from ..distributed.readout import expval as sharded_expval
+        return sharded_expval(qdev, wires, observables)
     if _should_use_triton_expval_all_z(qdev, wires, observables):
         all_z = triton_expval_all_z(qdev.states)
         if list(wires) == list(range(qdev.n_wires)):
@@ -385,9 +405,7 @@ class MeasureMultipleTimes(tq.QuantumModule):
 
         for layer in self.obs_list:
             # create a new q device for each time of measurement
-            qdev_new = tq.QuantumDevice(n_wires=qdev.n_wires)
-            qdev_new.clone_states(existing_states=qdev.states)
-            qdev_new.state = qdev.state
+            qdev_new = _copy_for_measurement(qdev)
 
             observables = []
             for wire in range(qdev.n_wires):

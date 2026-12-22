@@ -68,6 +68,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=1, help="Unmeasured iterations")
     parser.add_argument("--iterations", type=int, default=5, help="Measured iterations")
     parser.add_argument("--seed", type=int)
+    parser.add_argument("--fused-adam", action="store_true", help="Use the same fused Adam option as main.py")
     parser.add_argument("--output-dir", type=Path, default=Path("bench_results"))
     cli = parser.parse_args()
     if cli.iterations < 1 or cli.warmup < 0:
@@ -77,6 +78,7 @@ def main():
     from model.utils import get_config_path, setup_training
 
     args = setup_training(get_config_path(cli.config))
+    args.fused_adam = cli.fused_adam
     if cli.seed is not None:
         args.seed = cli.seed
     args.max_train_steps = (cli.iterations + cli.warmup) * args.batch_size

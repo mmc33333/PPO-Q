@@ -137,6 +137,60 @@ class ParallelTests(unittest.TestCase):
             with self.assertRaises(StopIteration):
                 next(gen)
 
+    def test_vectorized_epoch_matches_individual_batches(self):
+        from model.trainer import Batch, _even_ddp_minibatches, standardize
+
+        # Exercise all shard counts even when this test runs on one device.
+        rng = torch.Generator().manual_seed(16)
+        data = Batch(*(torch.randn(512, width, generator=rng).to(self.runtime.device)
+                       for width in (8, 2, 1, 1, 1)))
+        order = torch.randperm(512, generator=rng).to(self.runtime.device)
+        for world, size in ((2, 64), (4, 128), (8, 256)):
+            for rank in range(world):
+                rt = Runtime(self.runtime.device, rank, world)
+                batches = list(_even_ddp_minibatches(data, order, size, rt))
+                self.assertEqual(len(batches), 512 // size)
+                for ids, mini in zip(order.split(size), batches):
+                    for key in Batch._fields:
+                        full = getattr(data, key)[ids]
+                        if key == "advantages":
+                            full = standardize(full)
+                        expected = full.chunk(world)[rank]
+                        torch.testing.assert_close(getattr(mini, key), expected, atol=2e-6, rtol=1e-6)
+        constant = data._replace(advantages=torch.ones_like(data.advantages))
+        for mini in _even_ddp_minibatches(constant, order, 64, self.runtime):
+            self.assertTrue((mini.advantages == 0).all())
+
+    def test_fused_adam_matches_default(self):
+        if self.runtime.device.type != "cuda":
+            self.skipTest("fused Adam accelerator test")
+        from model.trainer import Batch, PPO
+
+        rt = self.runtime
+        args = preset("LunarLander(C)")
+        args.state_dim, args.action_dim = 8, 2
+        torch.manual_seed(27)
+        baseline = PPO(args, rt)
+        args.fused_adam = True
+        torch.manual_seed(27)
+        fused = PPO(args, rt)
+        self.assertFalse(baseline.optimizer_actor.defaults.get("fused"))
+        self.assertTrue(fused.optimizer_actor.defaults["fused"])
+        self.assertTrue(fused.optimizer_critic.defaults["fused"])
+        if rt.world_size > 1:
+            self.assertTrue(fused.model.gradient_as_bucket_view)
+        torch.manual_seed(101 + rt.rank)
+        for _ in range(3):
+            states = torch.randn(16, 8, device=rt.device)
+            actions, old, values = baseline.interact_with_env(states)
+            advantages = torch.randn(16, 1, device=rt.device)
+            mini = Batch(states, actions, old[:, None], advantages, values[:, None] + advantages)
+            baseline.update(mini)
+            fused.update(mini)
+        torch.testing.assert_close(flat(fused.model.parameters()), flat(baseline.model.parameters()),
+                                   atol=1e-5, rtol=1e-5)
+        rt.check_parameters(fused.model)
+
     def test_actor_critic_ddp_matches_global_update(self):
         from model.trainer import Batch, PPO, standardize
 

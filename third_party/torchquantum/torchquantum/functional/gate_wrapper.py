@@ -1,10 +1,9 @@
-import functools
 from contextlib import nullcontext
 import torch
 import numpy as np
 
 from typing import Callable, Union, Optional, List, Dict, TYPE_CHECKING
-from ..macro import C_DTYPE, F_DTYPE, ABC, ABC_ARRAY, INV_SQRT2
+from ..macro import C_DTYPE, F_DTYPE, ABC, INV_SQRT2
 from ..util.utils import pauli_eigs, diag
 from torchpack.utils.logging import logger
 from torchquantum.util import normalize_statevector
@@ -271,36 +270,19 @@ def apply_unitary_einsum(state, mat, wires):
 
     mat = mat.type(C_DTYPE).to(state.device)
 
-    # Tensor indices of the quantum state
-    state_indices = ABC[:total_wires]
-
-    # Indices of the quantum state affected by this operation
-    affected_indices = "".join(ABC_ARRAY[list(device_wires)].tolist())
-
-    # All affected indices will be summed over, so we need the same number
-    # of new indices
-    new_indices = ABC[total_wires: total_wires + len(device_wires)]
-
-    # The new indices of the state are given by the old ones with the
-    # affected indices replaced by the new_indices
-    new_state_indices = functools.reduce(
-        lambda old_string, idx_pair: old_string.replace(idx_pair[0], idx_pair[1]),
-        zip(affected_indices, new_indices),
-        state_indices,
-    )
-
-    # try:
-    #     cannot support too many qubits...
-    #     assert ABC[-1] not in state_indices + new_state_indices  \
-    #      + new_indices + affected_indices
-    # except AssertionError as err:
-    #     logger.exception(f"Cannot support too many qubit.")
-    #     raise err
-
-    state_indices = ABC[-1] + state_indices
-    new_state_indices = ABC[-1] + new_state_indices
+    # Reserve one label for the batch. Larger local shards may require
+    # upper-case indices as well, for example a two-wire gate on 24 wires.
+    labels = ABC if total_wires + len(device_wires) < len(ABC) else ABC + ABC.upper()
+    if total_wires + len(device_wires) >= len(labels):
+        return apply_unitary_bmm(state, mat.reshape(*shape_extension, 1 << len(wires), -1), wires)
+    state_indices = labels[:total_wires]
+    affected_indices = "".join(labels[w] for w in device_wires)
+    new_indices = labels[total_wires:total_wires + len(device_wires)]
+    new_state_indices = state_indices.translate(str.maketrans(affected_indices, new_indices))
+    state_indices = labels[-1] + state_indices
+    new_state_indices = labels[-1] + new_state_indices
     if is_batch_unitary:
-        new_indices = ABC[-1] + new_indices
+        new_indices = labels[-1] + new_indices
 
     # We now put together the indices in the notation numpy einsum
     # requires
@@ -473,6 +455,8 @@ def _apply_gate_direct_tensor(tensor, is_density, name, mat, method, wires, para
     """Apply one dynamic gate without reading or writing a device buffer."""
     cfg = config if config is not None else resolve_triton_config()
     with activate_config(cfg) if config is not None else nullcontext():
+        if name == "_shard_action":
+            return mat(tensor, params, inverse)
         if name == "_fused_cz_sequence":
             apply = tier3.triton_apply_cz_sequence_density if is_density else tier3.triton_apply_cz_sequence
             return apply(tensor, wires)
@@ -540,6 +524,8 @@ def gate_wrapper(
     if isinstance(wires, np.integer):
         wires = int(wires)
     wires = [wires] if isinstance(wires, int) else wires
+    if name == "globalphase":
+        wires = []
 
     if q_device.record_op:
         q_device.op_history.append(
@@ -565,6 +551,10 @@ def gate_wrapper(
             n_wires=n_wires,
             inverse=inverse,
         )
+        return
+
+    if getattr(q_device, "_sp", None) is not None:
+        q_device._sp.enqueue(name, mat, method, wires, params, inverse)
         return
 
     from . import fusion_opt, memory_opt

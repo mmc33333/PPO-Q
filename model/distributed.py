@@ -23,7 +23,9 @@ class Runtime:
             return model
         ids = [self.device.index] if self.device.type == "cuda" else None
         # The model has no running batch statistics. Rollouts bypass this wrapper.
-        return DistributedDataParallel(model, device_ids=ids, broadcast_buffers=False)
+        # Clipping and Adam can operate directly on the reduced bucket views.
+        return DistributedDataParallel(model, device_ids=ids, broadcast_buffers=False,
+                                       gradient_as_bucket_view=True)
 
     def gather(self, tensor):
         """Return equal-sized tensors in rank order. No implicit autograd."""
