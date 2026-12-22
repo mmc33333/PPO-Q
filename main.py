@@ -2,6 +2,16 @@
 import argparse
 
 
+def add_sp_options(parser):
+    """Shared by training and the single-state benchmark. Omission inherits TorchQuantum settings."""
+    parser.add_argument("--sp-product-init", action=argparse.BooleanOptionalAction,
+                        help="Batch eligible separable initial gates under SP (default off)")
+    parser.add_argument("--sp-reorder", action=argparse.BooleanOptionalAction,
+                        help="Group independent single-wire gates under SP (default off)")
+    parser.add_argument("--sp-layout", choices=("restore", "dynamic", "lookahead"),
+                        help="SP layout after a swap: restore per gate, keep, or plan ahead (default lookahead)")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train a PPO-Q policy locally or with torchrun.")
     parser.add_argument("config", nargs="?", default="CartPole", help="Preset name from config/")
@@ -10,6 +20,7 @@ def main():
     parser.add_argument("--fused-adam", action="store_true", help="Use PyTorch's optional fused Adam implementation")
     parser.add_argument("--state-parallel", action="store_true",
                         help="Shard each quantum state over the torchrun group. Default: single device or DDP")
+    add_sp_options(parser)
     parser.add_argument("--output-dir", default=".", help="Parent directory for runs/ and weights/")
     cli = parser.parse_args()
 
@@ -26,6 +37,9 @@ def main():
         args.max_train_steps = cli.max_train_steps
     args.fused_adam = cli.fused_adam
     args.state_parallel = cli.state_parallel
+    args.sp_product_init = cli.sp_product_init
+    args.sp_reorder = cli.sp_reorder
+    args.sp_layout = cli.sp_layout
 
     with training_runtime() as runtime:
         from model.trainer import trainer

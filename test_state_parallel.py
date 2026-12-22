@@ -69,6 +69,7 @@ class Checks:
         self.worst = Counter()
         self.counts = Counter()
         self.cases = []
+        self.policy_cases = []
 
     def check(self, label, x, ref, tol=1e-5):
         x = x.detach().cpu()
@@ -622,18 +623,21 @@ class Checks:
         self.check("no_local_wires", z, torch.zeros(1, n))
         self.check("local_size", q.get_states_1d(), torch.full((1, 1), 1 / math.sqrt(self.world)))
         # In-place modification must invalidate zero-state preparation.
-        q = tq.QuantumDevice(5, bsz=1, device=self.device, distributed=True, fusion=True)
-        q.states.zero_()
+        q = tq.QuantumDevice(5, bsz=1, device=self.device, distributed=True, fusion=True,
+                             sp_product_init=True)
         if self.rank == 0:
+            q.states.zero_()
             q.states.view(-1)[1] = 1.
         for i in range(5):
             q.h(i)
         expected = torch.tensor([1., -1.] * 16) / math.sqrt(32)
         self.check("inplace_init", q.get_states_1d(), self.slice(expected[None]))
+        assert q._sp.link.product_gates == 0
         q.reset_states(1)
         for i in range(5):
             q.h(i)
         self.check("zero_prefix", q.get_states_1d(), self.slice(expected.abs()[None]))
+        assert q._sp.link.product_gates == 5
         q.reset_states(2)
         q.reset_all_eq_states(2)
         self.check("equal", q.get_states_1d().abs(), self.slice(expected.abs()[None].repeat(2, 1)))
@@ -688,7 +692,7 @@ class Checks:
         from bench_state_parallel import analytic_one_block
         from model.models import PQCLayer
         for n, b in ((4, 1), (6, 3), (12, 8)):
-            with tq.triton_config(triton_level=2, fusion=True):
+            with tq.triton_config(triton_level=2, fusion=True, sp_product_init=True):
                 for mode in ["none", "checkpoint", "adjoint"]:
                     torch.manual_seed(806)
                     layer = PQCLayer(n, 1, distributed=True, memory_mode=mode).to(self.device)
@@ -701,6 +705,13 @@ class Checks:
                     self.check("product_z", z, ref)
                     self.check("product_grad", observed, grad, 2e-5)
         self.print("product-state prefix passed")
+
+    def policy(self):
+        if self.world == 2:
+            from test_sp_policy import check_policy
+            check_policy(self)
+        else:
+            self.print("SKIP policy suite requires two ranks")
 
     def precision_check(self):
         import torchquantum as tq
@@ -722,6 +733,8 @@ class Checks:
         dist.all_reduce(values, op=dist.ReduceOp.MAX)
         out = dict(world=self.world, device=str(self.device), precision=self.precision, counts=self.counts, names=self.cases,
                    max_errors=dict(zip(sorted(self.worst), values.tolist())))
+        if self.policy_cases:
+            out["policy_cases"] = self.policy_cases
         if self.rank == 0:
             print("PASS", json.dumps(out, sort_keys=True), flush=True)
             if self.args.json:
@@ -750,7 +763,7 @@ def main():
     parser.add_argument("--workers", type=int, help="Launch a local CPU/Gloo group, including on Windows")
     parser.add_argument("--suites", nargs="+", default=[
         "gates", "operator_registry", "circuits", "extras", "controlled", "density", "density_gates",
-        "readouts", "product", "edge", "modules", "reuse", "boundaries", "wide", "precision_check", "ppo",
+        "readouts", "product", "edge", "modules", "reuse", "boundaries", "wide", "precision_check", "ppo", "policy",
     ])
     parser.add_argument("--json")
     parser.add_argument("--verbose", action="store_true")

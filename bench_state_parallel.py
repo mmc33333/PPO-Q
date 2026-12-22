@@ -1,12 +1,14 @@
 """Benchmarks for single-state sharding. Run once per world size with torchrun."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import gc
 import json
 from pathlib import Path
 import statistics
 import sys
 import time
+
+from main import add_sp_options
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "third_party" / "torchquantum"))
 
@@ -17,14 +19,35 @@ def trace_link():
     current = []
     original = Link.__init__
 
-    def track(link, bits):
-        original(link, bits)
+    def track(link, *args, **kwargs):
+        original(link, *args, **kwargs)
         current.append(link)
     Link.__init__ = track
     try:
         yield current
     finally:
         Link.__init__ = original
+
+
+@contextmanager
+def trace_fusion():
+    """Count the first warmup's actual kernel calls, including any backward replay."""
+    from unittest.mock import patch
+    from torchquantum.functional import triton_tier2_gates as tier2, triton_tier3_fusion as tier3
+
+    counts = {}
+
+    def counter(fn, name):
+        def call(*args, **kwargs):
+            counts[name] = counts.get(name, 0) + 1
+            return fn(*args, **kwargs)
+        return call
+
+    with ExitStack() as stack:
+        for module, name in ((tier3, "triton_apply_small_tape"), (tier3, "triton_apply_cz_sequence"),
+                             (tier2, "triton_apply_cx_sequence"), (tier2, "triton_apply_ry_rz_pair")):
+            stack.enter_context(patch.object(module, name, counter(getattr(module, name), name)))
+        yield counts
 
 
 def analytic_one_block(layer, inputs, target):
@@ -70,14 +93,26 @@ def benchmark(rt, args, n, batch, mode, grad, links):
         torch.cuda.empty_cache()
     width = n - (world.bit_length() - 1)
     raw_mib = 8 * batch * (1 << width) / 2**20
+    limit = getattr(args, "max_fusion_gates", None)
+    layer = PQCLayer(n, args.blocks, triton_level=args.level, fusion=args.fusion,
+                     max_fusion_gates=tq.backend_config._UNSET if limit is None else limit,
+                     memory_mode=mode, distributed=world > 1 or args.one_shard,
+                     sp_product_init=getattr(args, "sp_product_init", None),
+                     sp_reorder=getattr(args, "sp_reorder", None),
+                     sp_layout=getattr(args, "sp_layout", None))
+    config = layer.execution_config(device, grad=grad)
+    requested = config["requested_config"]
+    settings = dict(n=n, b=batch, mode=mode, grad=grad, world=world, shard_mib=raw_mib,
+                    blocks=args.blocks, level=args.level, fusion=args.fusion, one_shard=args.one_shard,
+                    sp_product_init=requested["sp_product_init"], sp_reorder=requested["sp_reorder"],
+                    sp_layout=requested["sp_layout"], max_fusion_gates=requested["max_fusion_gates"],
+                    local_wires=width, warmup=args.warmup, repeats=args.repeats, seed=42, **config)
     if cuda:
         free, _ = torch.cuda.mem_get_info(device)
         minimum = min(item.item() for item in rt.gather(torch.tensor([free // (2**20)], device=device)))
         if minimum < args.reserve + args.buffers * raw_mib:
-            return dict(skipped=True, n=n, b=batch, mode=mode, grad=grad, free_mib=minimum,
-                        shard_mib=raw_mib, world=world)
-    layer = PQCLayer(n, args.blocks, triton_level=args.level, fusion=args.fusion,
-                     memory_mode=mode, distributed=world > 1 or args.one_shard).to(device)
+            return dict(skipped=True, free_mib=minimum, **settings)
+    layer.to(device)
     x = torch.randn(batch, n).to(device).requires_grad_(grad)
     weight = torch.randn(batch, n).to(device)
 
@@ -91,8 +126,12 @@ def benchmark(rt, args, n, batch, mode, grad, links):
                 loss.backward()
         return y.detach()
 
-    for _ in range(args.warmup):
-        call()
+    fusion_calls = None
+    if args.warmup:
+        with trace_fusion() as fusion_calls:
+            call()
+        for _ in range(args.warmup - 1):
+            call()
     rt.synchronize()
     rt.barrier()
     links.clear()
@@ -110,6 +149,10 @@ def benchmark(rt, args, n, batch, mode, grad, links):
     reserve = torch.cuda.max_memory_reserved(device) / 2**20 if cuda else 0.
     sent = sum(it.sent_bytes for it in links) / (2**20 * args.repeats)
     exchanges = sum(it.transfers for it in links) / args.repeats
+    # Sum all links created by the timed calls. A single layer may use more
+    # than one link. Forward scheduling counts exclude autograd exchanges.
+    counts = {name: sum(getattr(it, name) for it in links) / args.repeats
+              for name in ("product_gates", "reordered_gates", "layout_swaps")}
     if grad:
         if not all(p.grad is not None and torch.isfinite(p.grad).all() for p in layer.parameters()):
             raise RuntimeError("Missing or non-finite PQC gradient")
@@ -121,10 +164,9 @@ def benchmark(rt, args, n, batch, mode, grad, links):
     vals = rt.gather(torch.tensor([*times, peak, reserve, sent, exchanges], device=device))
     worst = torch.stack(vals).max(0).values.tolist()
     t = worst[:-4]
-    result = dict(n=n, b=batch, mode=mode, grad=grad, world=world, shard_mib=raw_mib,
+    result = dict(**settings, **counts, warmup_fusion_calls=fusion_calls,
                   measured_ms=t, median_ms=statistics.median(t), peak_mib=worst[-4],
                   reserved_mib=worst[-3], sent_mib=worst[-2], exchanges=worst[-1],
-                  blocks=args.blocks, level=args.level, fusion=args.fusion, one_shard=args.one_shard,
                   state_dtype=str(tq.macro.C_DTYPE), measurement_dtype=str(y.dtype),
                   gradient_dtype=str(gradients.dtype) if grad else None)
     if rt.primary:
@@ -148,13 +190,15 @@ def benchmark(rt, args, n, batch, mode, grad, links):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", nargs="+", default=["4x64", "18x64", "20x16"])
-    parser.add_argument("--modes", nargs="+", default=["none", "checkpoint", "adjoint"])
+    parser.add_argument("--modes", nargs="+", default=["none"], choices=("none", "checkpoint", "adjoint"))
     parser.add_argument("--forward-only", action="store_true")
     parser.add_argument("--one-shard", action="store_true",
                         help="Run the sharding scheduler on one card to isolate algorithmic speedup")
+    add_sp_options(parser)
     parser.add_argument("--blocks", type=int, default=1)
-    parser.add_argument("--level", type=int, default=2)
-    parser.add_argument("--fusion", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--level", type=int, choices=(0, 1, 2), default=2)
+    parser.add_argument("--fusion", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--max-fusion-gates", type=int, help="Override TQ_MAX_FUSION_GATES")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--reserve", type=int, default=4096, help="Leave this much free HBM in MiB")
@@ -162,8 +206,9 @@ def main():
                         help="Conservative estimate of live shard-sized allocations per rank")
     parser.add_argument("--jsonl", required=True)
     args = parser.parse_args()
+    if args.warmup < 0 or args.repeats < 1:
+        parser.error("Require --warmup >= 0 and --repeats >= 1")
     from model.distributed import training_runtime
-    from contextlib import ExitStack
     import torch.distributed as dist
     with training_runtime() as rt, trace_link() as links, ExitStack() as stack:
         if args.one_shard:

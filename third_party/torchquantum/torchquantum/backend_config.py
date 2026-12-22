@@ -8,6 +8,7 @@ import warnings
 
 _UNSET = object()
 _FALLBACKS = {"native", "naive", "autograd_3gemm", "autograd_4gemm"}
+_SP_FIELDS = ("sp_product_init", "sp_reorder", "sp_layout")
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,9 @@ class TritonConfig:
     fusion: bool = False
     max_fusion_gates: Optional[int] = None
     memory_mode: str = "none"
+    sp_product_init: bool = False
+    sp_reorder: bool = False
+    sp_layout: str = "lookahead"
 
     def __post_init__(self):
         level = self.triton_level
@@ -30,6 +34,14 @@ class TritonConfig:
         if not isinstance(mode, str) or mode.strip().lower() not in ("none", "checkpoint", "adjoint"):
             raise ValueError("memory_mode must be none, checkpoint or adjoint")
         object.__setattr__(self, "memory_mode", mode.strip().lower())
+        if not isinstance(self.sp_product_init, bool):
+            raise TypeError("sp_product_init must be a bool")
+        if not isinstance(self.sp_reorder, bool):
+            raise TypeError("sp_reorder must be a bool")
+        layout = self.sp_layout
+        if not isinstance(layout, str) or layout.strip().lower() not in ("restore", "dynamic", "lookahead"):
+            raise ValueError("sp_layout must be restore, dynamic or lookahead")
+        object.__setattr__(self, "sp_layout", layout.strip().lower())
         if level < 2 and self.fusion:
             warnings.warn("fusion=True requires triton_level=2; disabling fusion.", UserWarning, stacklevel=3)
             object.__setattr__(self, "fusion", False)
@@ -63,8 +75,12 @@ def resolve_fallback_complex_backend() -> str:
     return backend if backend in _FALLBACKS else "autograd_4gemm"
 
 
-def _resolve(global_fields, context_fields, device_fields):
+def _resolve(global_fields, context_fields, device_fields, *, local=False):
     fields = {**global_fields, **(context_fields or {}), **(device_fields or {})}
+    if local:
+        # SP-only context changes must not split ordinary fusion or replay queues.
+        for key in _SP_FIELDS:
+            fields.pop(key, None)
     legacy = _backend() in _FALLBACKS
     if "triton_level" not in fields:
         tier2 = os.environ.get("TQ_TRITON_TIER2", "").strip().lower()
@@ -80,40 +96,60 @@ def _resolve(global_fields, context_fields, device_fields):
     return TritonConfig(**fields)
 
 
-def resolve_triton_config(q_device=None) -> TritonConfig:
+def resolve_triton_config(q_device=None, *, for_execution=True) -> TritonConfig:
     snapshot = _ACTIVE_SNAPSHOT.get()
     if snapshot is not None:
         return snapshot
     overrides = q_device.__dict__.get("_tq_triton_overrides") if q_device is not None else None
-    return _resolve(_GLOBAL_OVERRIDES, _CONTEXT_OVERRIDES.get(), overrides)
+    local = for_execution and q_device is not None and q_device.__dict__.get("distributed") is False
+    return _resolve(_GLOBAL_OVERRIDES, _CONTEXT_OVERRIDES.get(), overrides, local=local)
 
 
-get_triton_config = resolve_triton_config
+def get_triton_config(q_device=None) -> TritonConfig:
+    """Include all configured fields, even when the device is not sharded."""
+    return resolve_triton_config(q_device, for_execution=False)
 
 
-def _merge(previous, triton_level, fusion, max_fusion_gates, memory_mode):
+def _merge(previous, triton_level, fusion, max_fusion_gates, memory_mode,
+           sp_product_init, sp_reorder, sp_layout):
     fields = dict(previous or {})
     # Store explicit fields independently. A device can raise the effective
     # level even when a lower scope's fusion request cannot run at that level.
     for key, value, omitted in (("triton_level", triton_level, None), ("fusion", fusion, None),
                                 ("max_fusion_gates", max_fusion_gates, _UNSET),
-                                ("memory_mode", memory_mode, None)):
+                                ("memory_mode", memory_mode, None),
+                                ("sp_product_init", sp_product_init, None),
+                                ("sp_reorder", sp_reorder, None),
+                                ("sp_layout", sp_layout, None)):
         if value is not omitted:
             fields[key] = getattr(TritonConfig(**{key: value}), key)
     return fields
 
 
-def _set_instance_config(instance, triton_level, fusion, max_fusion_gates, memory_mode):
+def _init_instance_config(instance, triton_level, fusion, max_fusion_gates, memory_mode,
+                          sp_product_init, sp_reorder, sp_layout):
+    # Leave plain modules and devices lazy: all settings are inherited at call time.
+    if (triton_level is not None or fusion is not None or max_fusion_gates is not _UNSET
+            or memory_mode is not None or sp_product_init is not None
+            or sp_reorder is not None or sp_layout is not None):
+        _set_instance_config(instance, triton_level, fusion, max_fusion_gates, memory_mode,
+                             sp_product_init, sp_reorder, sp_layout)
+
+
+def _set_instance_config(instance, triton_level, fusion, max_fusion_gates, memory_mode,
+                         sp_product_init, sp_reorder, sp_layout):
     fields = _merge(instance.__dict__.get("_tq_triton_overrides"), triton_level, fusion,
-                    max_fusion_gates, memory_mode)
+                    max_fusion_gates, memory_mode, sp_product_init, sp_reorder, sp_layout)
     cfg = _resolve(_GLOBAL_OVERRIDES, _CONTEXT_OVERRIDES.get(), fields)
     instance.__dict__["_tq_triton_overrides"] = fields or None
     return _ACTIVE_SNAPSHOT.get() or cfg
 
 
-def set_triton_config(*, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None) -> TritonConfig:
+def set_triton_config(*, triton_level=None, fusion=None, max_fusion_gates=_UNSET,
+                      memory_mode=None, sp_product_init=None, sp_reorder=None, sp_layout=None) -> TritonConfig:
     global _GLOBAL_OVERRIDES
-    fields = _merge(_GLOBAL_OVERRIDES, triton_level, fusion, max_fusion_gates, memory_mode)
+    fields = _merge(_GLOBAL_OVERRIDES, triton_level, fusion, max_fusion_gates, memory_mode,
+                    sp_product_init, sp_reorder, sp_layout)
     cfg = _resolve(fields, _CONTEXT_OVERRIDES.get(), None)
     _GLOBAL_OVERRIDES = fields
     return _ACTIVE_SNAPSHOT.get() or cfg
@@ -124,8 +160,10 @@ def reset_triton_config() -> None:
 
 
 @contextmanager
-def triton_config(*, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None):
-    fields = _merge(_CONTEXT_OVERRIDES.get(), triton_level, fusion, max_fusion_gates, memory_mode)
+def triton_config(*, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None,
+                  sp_product_init=None, sp_reorder=None, sp_layout=None):
+    fields = _merge(_CONTEXT_OVERRIDES.get(), triton_level, fusion, max_fusion_gates, memory_mode,
+                    sp_product_init, sp_reorder, sp_layout)
     token = _CONTEXT_OVERRIDES.set(fields)
     try:
         yield resolve_triton_config()

@@ -172,35 +172,63 @@ class Shards:
                 else:
                     yield g
 
+    def _agree_segment(self, raw, checkpoint, canonical, readout):
+        cfg = self.cfg
+        pristine = cfg.sp_product_init and not self.density and self._pristine(raw)
+        limit = cfg.max_fusion_gates
+        return self.link.agree_segment(
+            raw.device, pristine, n=self.n, batch=raw.size(0), density=self.density,
+            gates=len(self.queue), canonical=canonical, readout=readout is not None,
+            grad=self.grad_mode[0], inference=self.grad_mode[1], checkpoint=checkpoint,
+            caller_grad=torch.is_grad_enabled(), caller_inference=torch.is_inference_mode_enabled(),
+            triton_level=cfg.triton_level, fusion=cfg.fusion,
+            max_fusion_gates=-1 if limit is None else min(limit, (1 << 63) - 1),
+            memory_mode=("none", "checkpoint", "adjoint").index(cfg.memory_mode),
+            sp_product_init=cfg.sp_product_init, sp_reorder=cfg.sp_reorder,
+            sp_layout=("restore", "dynamic", "lookahead").index(cfg.sp_layout))
+
     def execute(self, canonical=False, readout=None):
         """Return a local tensor, or a compact local readout when requested."""
         q = self.owner()
         raw = q._buffers[q._tq_buffer_name]
         if not self.queue and (not canonical or not self.swaps):
             return raw if readout is None else readout(raw)
+        # Measurements can continue in the caller's grad context after execute
+        # returns. Check that context before installing the enqueue snapshot.
+        checkpoint = q.__dict__.get("_tq_checkpoint_block", False) or (
+            self.density and self.cfg.memory_mode == "adjoint")
+        product = self._agree_segment(raw, checkpoint, canonical, readout)
         grad, inference = self.grad_mode
         with torch.inference_mode(inference), torch.set_grad_enabled(grad), activate_config(self.cfg):
-            local = _Local(raw, q.__dict__.get("_tq_checkpoint_block", False)
-                           or (self.density and self.cfg.memory_mode == "adjoint"))
+            local = _Local(raw, checkpoint)
+            restore = self.cfg.sp_layout == "restore"
+            if restore and self.swaps:
+                # A previous dynamic/lookahead segment can leave a live layout.
+                self._restore(local)
             ops = list(self._expand(raw.device))
-            if self.cfg.effective_fusion and self._initial is not None and not self.density:
-                ops = prepare(ops, local, self.link, self.cfg, self._pristine(raw))
+            if product:
+                ops = prepare(ops, local, self.link)
             self._initial = None
-            ops = self._schedule(ops)
-            future = defaultdict(deque)
-            for i, op in enumerate(ops):
-                if op.name not in DIAGONAL:
-                    for w in op.wires:
-                        future[w].append(i)
+            if self.cfg.sp_reorder:
+                ordered = self._schedule(ops)
+                self.link.reordered_gates += sum(a is not b for a, b in zip(ops, ordered))
+                ops = ordered
+            future = None
+            if self.k and self.cfg.sp_layout == "lookahead":
+                future = defaultdict(deque)
+                for i, op in enumerate(ops):
+                    if op.name not in DIAGONAL:
+                        for w in op.wires:
+                            future[w].append(i)
             for op in ops:
-                if op.name not in DIAGONAL:
+                if future is not None and op.name not in DIAGONAL:
                     for w in op.wires:
                         future[w].popleft()
                 self._dispatch(local, op, future)
+                if restore and self.swaps:
+                    self._restore(local)
             if canonical:
-                for g, l in reversed(self.swaps):
-                    self._exchange(local, g, l)
-                self.swaps.clear()
+                self._restore(local)
             values = local.adjoint_readout(readout) if readout is not None else None
             state = local.states
             q._buffers[q._tq_buffer_name] = state
@@ -213,8 +241,8 @@ class Shards:
     def _schedule(self, ops):
         """Group independent one-wire gates, preserving each wire's gate order.
 
-        Prefer wires that are local at segment entry. Dispatch uses the current
-        layout and future use distances to choose actual exchanges.
+        Prefer wires that are local at segment entry. The layout policy
+        chooses actual exchanges during dispatch, after this pass.
         """
         result = []
         groups = defaultdict(list)
@@ -238,17 +266,24 @@ class Shards:
     def _exchange(self, local, g, l):
         local.boundary(IndexSwap(self.link, self.link.mask(g), l - self.k + 1), self.cfg)
         self.order[g], self.order[l] = self.order[l], self.order[g]
+        self.link.layout_swaps += 1
+
+    def _restore(self, local):
+        for g, l in reversed(self.swaps):
+            self._exchange(local, g, l)
+        self.swaps.clear()
 
     def _localize(self, local, wires, future):
         for w in wires:
             g = self.order.index(w)
             if g < self.k:
-                # Evict the bit whose next non-diagonal operation is farthest away.
+                # Fixed policies use the first available physical slot. Only
+                # lookahead prefers the farthest next non-diagonal use.
                 def priority(i):
                     uses = future[self.order[i]]
                     return (uses[0] if uses else math.inf, -i)
-                l = max((i for i in range(self.k, self.n) if self.order[i] not in wires),
-                        key=priority)
+                slots = (i for i in range(self.k, self.n) if self.order[i] not in wires)
+                l = next(slots) if future is None else max(slots, key=priority)
                 self._exchange(local, g, l)
                 self.swaps.append((g, l))
 

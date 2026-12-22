@@ -2,7 +2,6 @@
 from collections import defaultdict
 
 import torch
-import torch.distributed as dist
 
 from ..functional.gate_wrapper import gate_wrapper
 
@@ -18,7 +17,7 @@ def _product(factors):
     return (left.unsqueeze(2) * right.unsqueeze(1)).flatten(1)
 
 
-def prepare(ops, local, link, cfg, pristine):
+def prepare(ops, local, link):
     """Batch independent wires through the unchanged one-wire execution path.
 
     Only the initial, uniform sequence of supported one-wire gates is folded.
@@ -34,25 +33,16 @@ def prepare(ops, local, link, cfg, pristine):
         groups[op.wires[0]].append(op)
         end += 1
     n = local.n_wires + link.k
-    if len(groups) != n:
+    if not n or len(groups) != n:
         return ops
     wires = [groups[i] for i in range(n)]
     signature = [(g.name, g.inverse) for g in wires[0]]
     if any([(g.name, g.inverse) for g in gs] != signature for gs in wires[1:]):
         return ops
-    if cfg.max_fusion_gates is not None and len(signature) > cfg.max_fusion_gates:
-        return ops
-
     b = local.bsz
     state = local._get_raw_states()
-    # A user may edit only one rank's zero shard in place. Agree on eligibility
-    # before choosing an execution path with a different communication schedule.
-    if link.size > 1:
-        edited = torch.tensor(int(not pristine), device=state.device, dtype=torch.int32)
-        dist.all_reduce(edited)
-        pristine = not edited.item()
-    if not pristine:
-        return ops
+    # The worker inherits the active backend snapshot. Any fusion limit
+    # applies to its local kernels, never to the length of the prefix.
     init = state.new_zeros((b * n, 2))
     init[:, 0] = 1
     worker = type(local)(init, local._tq_checkpoint_block)
@@ -75,4 +65,5 @@ def prepare(ops, local, link, cfg, pristine):
     else:
         seed = coefficient
     local._set_raw_states(seed.reshape_as(state))
+    link.product_gates += end
     return ops[end:]

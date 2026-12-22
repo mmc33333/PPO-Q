@@ -25,7 +25,9 @@ SOFTWARE.
 import torch.nn as nn
 import torchquantum as tq
 
-from ..backend_config import _UNSET, TritonConfig, _set_instance_config, resolve_triton_config, triton_config
+from ..backend_config import (
+    _UNSET, TritonConfig, _init_instance_config, _set_instance_config, get_triton_config, triton_config,
+)
 from abc import ABCMeta
 from typing import Iterable
 
@@ -68,7 +70,8 @@ class QuantumModule(nn.Module):
     
     _tq_triton_overrides = None
 
-    def __init__(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None) -> None:
+    def __init__(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None,
+                 sp_product_init=None, sp_reorder=None, sp_layout=None) -> None:
         """Initialize the QuantumModule.
         
         Returns:
@@ -79,10 +82,8 @@ class QuantumModule(nn.Module):
         """
         
         super().__init__()
-        if (triton_level is not None or fusion is not None
-                or max_fusion_gates is not _UNSET or memory_mode is not None):
-            self.set_triton_config(triton_level=triton_level, fusion=fusion,
-                                   max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
+        _init_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode,
+                              sp_product_init, sp_reorder, sp_layout)
         self.static_mode = False
         self.graph = None
         self.parent_graph = None
@@ -99,14 +100,16 @@ class QuantumModule(nn.Module):
         self.noise_model_tq = None
         self.Operator_list = None
     
-    def set_triton_config(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None) -> TritonConfig:
-        return _set_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode)
+    def set_triton_config(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET,
+                          memory_mode=None, sp_product_init=None, sp_reorder=None, sp_layout=None) -> TritonConfig:
+        return _set_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode,
+                                    sp_product_init, sp_reorder, sp_layout)
 
     def reset_triton_config(self) -> None:
         self.__dict__["_tq_triton_overrides"] = None
 
     def get_triton_config(self) -> TritonConfig:
-        return resolve_triton_config(self)
+        return get_triton_config(self)
 
     def __call__(self, *args, **kwargs):
         overrides = self._tq_triton_overrides

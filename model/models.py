@@ -5,6 +5,8 @@ import torch.nn.functional as F
 from torch.distributions import Beta
 
 import logging
+import os
+from dataclasses import asdict
 from time import sleep
 from abc import ABCMeta
 
@@ -410,10 +412,11 @@ class PQCLayer(tq.QuantumModule):
         use_quafu_simulator=True,
         quantum_device="Dongling",
         *, triton_level=None, fusion=None, max_fusion_gates=tq.backend_config._UNSET, memory_mode=None,
-        distributed=False,
+        distributed=False, sp_product_init=None, sp_reorder=None, sp_layout=None,
     ) -> None:
         super().__init__(triton_level=triton_level, fusion=fusion,
-                         max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
+                         max_fusion_gates=max_fusion_gates, memory_mode=memory_mode,
+                         sp_product_init=sp_product_init, sp_reorder=sp_reorder, sp_layout=sp_layout)
         self.n_wires = n_wires
         self.n_blocks = n_blocks
         self.H_layer = H2All(n_wires)
@@ -431,6 +434,26 @@ class PQCLayer(tq.QuantumModule):
         self.measure = tq.MeasureAll(tq.PauliZ)
         self.quantum_device = quantum_device
         self.ALL_COUNT = 0
+
+    def execution_config(self, device, *, grad=True):
+        """Report policy eligibility separately from per-gate execution counts."""
+        from torchquantum.functional.triton_kernels import is_triton_available
+
+        cfg = self.get_triton_config()
+        # Preserve explicit module requests even if a lower level disables fusion.
+        requested = {**asdict(cfg), **(self._tq_triton_overrides or {}), "distributed": self.distributed}
+        triton = device.type == "cuda" and is_triton_available()
+        effective = dict(asdict(cfg), distributed=self.distributed,
+                         triton_level=cfg.triton_level if triton else 0,
+                         fusion=triton and cfg.effective_fusion,
+                         memory_mode=cfg.memory_mode if grad else "none",
+                         fallback_backend=tq.backend_config.resolve_fallback_complex_backend())
+        if not self.distributed:
+            effective.update(sp_product_init=False, sp_reorder=False, sp_layout=None)
+        env = ("TQ_COMPLEX_BACKEND", "TQ_TRITON_TIER2", "TQ_TRITON_FUSION",
+               "TQ_MAX_FUSION_GATES", "TQ_FUSION_SMALL_MAX_WIRES", "TQ_MEMORY_MODE")
+        return dict(requested_config=requested, effective_config=effective,
+                    config_env={key: os.environ[key] for key in env if key in os.environ})
 
     def _forward(self, x):
         bsz = x.shape[0]

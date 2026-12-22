@@ -28,7 +28,7 @@ import numpy as np
 from torchquantum.macro import C_DTYPE
 from torchquantum.functional import func_name_dict, func_name_dict_collect
 from typing import Union
-from ..backend_config import _UNSET
+from ..backend_config import _UNSET, _init_instance_config
 from .devices import _PendingStateDevice
 
 __all__ = ["NoiseDevice"]
@@ -46,6 +46,7 @@ class NoiseDevice(_PendingStateDevice):
         record_op: bool = False,
         *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None,
         distributed: bool = False,
+        sp_product_init=None, sp_reorder=None, sp_layout=None,
     ):
         """A quantum device that support the density matrix simulation
         Args:
@@ -54,14 +55,15 @@ class NoiseDevice(_PendingStateDevice):
             bsz: batch size of the quantum state
             device: which classical computing device to use, 'cpu' or 'cuda'
             distributed: shard the row-major density tensor over an initialized default group.
+            sp_product_init: accepted for compatibility, never used for density matrices.
+            sp_reorder: group independent one-wire gates in a sharded segment.
+            sp_layout: sharded wire placement policy (restore, dynamic or lookahead).
             record_op: whether to record the operations on the quantum device and then
                 they can be used to construct a static computation graph
         """
         super().__init__()
-        if (triton_level is not None or fusion is not None
-                or max_fusion_gates is not _UNSET or memory_mode is not None):
-            self.set_triton_config(triton_level=triton_level, fusion=fusion,
-                                   max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
+        _init_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode,
+                              sp_product_init, sp_reorder, sp_layout)
         # number of qubits
         # the states are represented in a multi-dimension tensor
         # from left to right: qubit 0 to n

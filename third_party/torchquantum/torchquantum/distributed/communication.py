@@ -100,8 +100,34 @@ class Link:
         self.k = self.size.bit_length() - 1
         if n_bits < self.k:
             raise ValueError("More ranks than state amplitudes")
+        # Forward scheduling decisions, independent of backward/replay traffic.
+        self.product_gates = 0
+        self.reordered_gates = 0
+        self.layout_swaps = 0
         self.transfers = 0
         self.sent_bytes = 0
+
+    def agree_segment(self, device, pristine, **fields):
+        """Check a deferred segment once, before ranks can choose different swaps.
+
+        A user may edit just one rank's zero shard. Share its eligibility in
+        the same collective, falling back to the original gates on every rank.
+        All processes still have to submit the same circuit and readouts.
+        """
+        if self.size == 1:
+            return pristine
+        # A collective may write its outputs outside the caller's inference scope.
+        with torch.inference_mode(False):
+            row = torch.tensor((*fields.values(), pristine), device=device, dtype=torch.int64)
+            rows = [torch.empty_like(row) for _ in range(self.size)]
+            dist.all_gather(rows, row)
+            rows = torch.stack(rows).tolist()
+        if any(row[:-1] != rows[0][:-1] for row in rows[1:]):
+            different = [name for i, name in enumerate(fields)
+                         if any(row[i] != rows[0][i] for row in rows[1:])]
+            raise RuntimeError("SP configuration or segment mismatch across ranks: "
+                               + ", ".join(different))
+        return all(row[-1] for row in rows)
 
     def mask(self, position):
         return 1 << (self.k - 1 - position)

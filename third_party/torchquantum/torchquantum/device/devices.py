@@ -26,7 +26,9 @@ import torch
 import torch.nn as nn
 import numpy as np
 
-from ..backend_config import _UNSET, TritonConfig, _set_instance_config, resolve_triton_config
+from ..backend_config import (
+    _SP_FIELDS, _UNSET, TritonConfig, _init_instance_config, _set_instance_config, get_triton_config,
+)
 from torchquantum.macro import C_DTYPE
 from torchquantum.functional import func_name_dict, func_name_dict_collect
 
@@ -48,16 +50,22 @@ class _PendingStateDevice(nn.Module):
 
         self.__dict__["_tq_triton_overrides"] = None
 
-    def set_triton_config(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None) -> TritonConfig:
-        self.flush_pending()
-        return _set_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode)
+    def set_triton_config(self, *, triton_level=None, fusion=None, max_fusion_gates=_UNSET,
+                          memory_mode=None, sp_product_init=None, sp_reorder=None, sp_layout=None) -> TritonConfig:
+        if (self.distributed or triton_level is not None or fusion is not None
+                or max_fusion_gates is not _UNSET or memory_mode is not None):
+            self.flush_pending()
+        return _set_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode,
+                                    sp_product_init, sp_reorder, sp_layout)
 
     def reset_triton_config(self) -> None:
-        self.flush_pending()
+        overrides = self._tq_triton_overrides
+        if self.distributed or not overrides or any(key not in _SP_FIELDS for key in overrides):
+            self.flush_pending()
         self.__dict__["_tq_triton_overrides"] = None
 
     def get_triton_config(self) -> TritonConfig:
-        return resolve_triton_config(self)
+        return get_triton_config(self)
 
     @property
     def has_pending(self):
@@ -114,6 +122,7 @@ class QuantumDevice(_PendingStateDevice):
         record_op: bool = False,
         *, triton_level=None, fusion=None, max_fusion_gates=_UNSET, memory_mode=None,
         distributed: bool = False,
+        sp_product_init=None, sp_reorder=None, sp_layout=None,
     ):
         """A quantum device that contains the quantum state vector.
         Args:
@@ -123,14 +132,15 @@ class QuantumDevice(_PendingStateDevice):
             device: which classical computing device to use, 'cpu' or 'cuda'
             distributed: shard amplitudes across an initialized default group.
                 Each rank runs the same circuit and reads only its local states.
+            sp_product_init: batch a separable prefix on a pristine zero state.
+            sp_reorder: group independent one-wire gates in a sharded segment.
+            sp_layout: sharded wire placement policy (restore, dynamic or lookahead).
             record_op: whether to record the operations on the quantum device and then
                 they can be used to construct a static computation graph
         """
         super().__init__()
-        if (triton_level is not None or fusion is not None
-                or max_fusion_gates is not _UNSET or memory_mode is not None):
-            self.set_triton_config(triton_level=triton_level, fusion=fusion,
-                                   max_fusion_gates=max_fusion_gates, memory_mode=memory_mode)
+        _init_instance_config(self, triton_level, fusion, max_fusion_gates, memory_mode,
+                              sp_product_init, sp_reorder, sp_layout)
         # number of qubits
         # the states are represented in a multi-dimension tensor
         # from left to right: qubit 0 to n

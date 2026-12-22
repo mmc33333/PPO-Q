@@ -108,6 +108,66 @@ Use `distributed=True` on a TorchQuantum device or a `PQCLayer` to split
 `triton_level`, `fusion`, `max_fusion_gates` and `memory_mode`. The existing
 configuration precedence is unchanged.
 
+#### Control the sharding scheduler
+
+Set the following options on a device, a quantum module, or through
+`tq.triton_config(...)` and `tq.set_triton_config(...)`. Device overrides take
+priority. The same options are available in `main.py` and `bench_state_parallel.py`.
+They have no effect on ordinary single-device execution or DDP.
+
+| Keyword | Default | Effect when sharding |
+|---|---|---|
+| `sp_product_init` | `False` | Batch a uniform, separable prefix of H/RX/RY/RZ gates on an untouched pure zero state. Neither fusion nor a minimum fusion length is required. |
+| `sp_reorder` | `False` | Group independent single-wire gates within each uninterrupted single-wire run, preserving the order on each wire. |
+| `sp_layout` | `"lookahead"` | Choose where to place a rank bit when a local gate needs it. All three policies retain necessary communication. |
+
+`restore` uses the first eligible local slot and reverses the swaps after
+each gate. `dynamic` uses the same slot rule and keeps the new layout.
+`lookahead` keeps the layout and evicts the eligible wire used farthest in
+the future by a non-diagonal gate. It works with reordering disabled.
+Reading the full state in logical order can add swaps. Measuring Z on a pure
+state can use the current layout directly.
+
+For an original-order control, explicitly disable both SP transformations
+and local fusion, and use ordinary autograd. For example, after initializing
+the group, use `tq.QuantumDevice(3, distributed=True, device=rt.device,
+sp_product_init=False, sp_reorder=False, sp_layout="lookahead", fusion=False,
+memory_mode="none")`. Floating-point reductions can still vary across runs.
+All ranks must use the same circuit and settings. A small collective checks
+segment settings and prefix eligibility before dispatch. It does not compare
+the gate contents or inputs.
+
+Before this change, SP always reordered independent gates and only tried
+product initialization with effective fusion and an eligible prefix within
+the fusion limit. To reproduce that configuration, use `--sp-reorder
+--sp-layout lookahead` and choose `--sp-product-init` or
+`--no-sp-product-init` according to the previous run's eligibility. Specify
+the original backend, fusion and memory settings explicitly. The benchmark
+now defaults to `--no-fusion --modes none`.
+
+```bash
+# Controlled PPO run. Change only --sp-layout for the three-way comparison.
+TQ_TRITON_FUSION=0 TQ_MEMORY_MODE=none torchrun --standalone --nproc-per-node=2 \
+    main.py CartPole --state-parallel --no-sp-product-init --no-sp-reorder \
+    --sp-layout lookahead --max-train-steps 512 --output-dir bench_results/sp_control
+
+# Product preparation with local fusion disabled.
+torchrun --standalone --nproc-per-node=2 bench_state_parallel.py --cases 12x8 \
+    --sp-product-init --no-sp-reorder --sp-layout dynamic --no-fusion \
+    --modes none --jsonl sp_init.jsonl
+python test_state_parallel.py --workers 2 --suites policy --json policy.json
+```
+
+Training summaries and benchmark records include requested and effective
+settings plus relevant environment overrides. In benchmarks, `product_gates`,
+`reordered_gates` (gates whose positions changed) and `layout_swaps` are
+forward counts per timed call. `exchanges` and `sent_mib` include backward
+point-to-point traffic when gradients are enabled. They exclude collectives.
+`warmup_fusion_calls` counts instrumented fusion calls in the first warmup,
+including replay, and is null with zero warmups.
+
+#### Local kernels and usage
+
 Single-device and sharded execution share the Triton parameter-gradient
 reduction in `functional/triton_reduction.py`. For angle and matrix kernels,
 up to 256 contributing programs per output scalar use direct FP32 atomic
@@ -169,9 +229,9 @@ python test_state_parallel.py --workers 2
 # PPU checks and a comparison using the same scheduler on one and two cards
 CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 test_state_parallel.py
 CUDA_VISIBLE_DEVICES=0 python bench_state_parallel.py --one-shard --cases 20x16 \
-    --modes adjoint --buffers 8 --jsonl bench_single.jsonl
+    --sp-product-init --sp-reorder --fusion --modes adjoint --buffers 8 --jsonl bench_single.jsonl
 CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 bench_state_parallel.py \
-    --cases 20x16 --modes adjoint --buffers 8 --jsonl bench_pair.jsonl
+    --cases 20x16 --sp-product-init --sp-reorder --fusion --modes adjoint --buffers 8 --jsonl bench_pair.jsonl
 ```
 
 - Use a power-of-two process count with at most one rank per amplitude.

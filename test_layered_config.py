@@ -39,7 +39,12 @@ class LayeredConfigTests(unittest.TestCase):
 
     def test_defaults_validation_and_live_env(self):
         self.assertEqual(tq.get_triton_config(), tq.TritonConfig(2, False, None, "none"))
+        defaults = tq.get_triton_config()
+        self.assertEqual((defaults.sp_product_init, defaults.sp_reorder, defaults.sp_layout),
+                         (False, False, "lookahead"))
         for key, values in {"triton_level": [3, -1, True, 1.0], "fusion": [1, "true"],
+                            "sp_product_init": [0, "true"], "sp_reorder": [1, "false"],
+                            "sp_layout": [False, "fixed", ""],
                             "max_fusion_gates": [-1, False, 1.5], "memory_mode": [1, "other"]}.items():
             for value in values:
                 with self.subTest(key=key, value=value), self.assertRaises((ValueError, TypeError)):
@@ -108,6 +113,71 @@ class LayeredConfigTests(unittest.TestCase):
             self.assertEqual(before.keys(), module.state_dict().keys())
             for key, value in module.state_dict().items():
                 self.assertTrue(torch.equal(value, before[key]))
+
+    def test_sp_scope_precedence_and_independence(self):
+        class Circuit(tq.QuantumModule):
+            def forward(self, dev):
+                return dev.get_triton_config()
+
+        tq.set_triton_config(sp_reorder=True, sp_layout=" Restore ")
+        circuit = Circuit(sp_product_init=True, sp_reorder=False)
+        for cls in (tq.QuantumDevice, tq.NoiseDevice):
+            dev = cls(2, sp_layout="lookahead")
+            with tq.triton_config(triton_level=0, sp_layout="dynamic"):
+                self.assertEqual(circuit(dev), tq.TritonConfig(0, sp_product_init=True))
+                dev.reset_triton_config()
+                snap = circuit(dev)
+                self.assertEqual(snap, tq.TritonConfig(0, sp_product_init=True, sp_layout="dynamic"))
+                self.assertEqual(dev.get_triton_config(), tq.TritonConfig(0, sp_reorder=True, sp_layout="dynamic"))
+            with activate_config(snap):
+                self.assertIs(circuit(dev), snap)
+            dev.set_triton_config(fusion=True, sp_reorder=False)
+            self.assertEqual(dev.get_triton_config(), tq.TritonConfig(fusion=True, sp_layout="restore"))
+            with self.assertRaisesRegex(ValueError, "sp_layout"):
+                dev.set_triton_config(sp_reorder=True, sp_layout="invalid")
+            self.assertFalse(dev.get_triton_config().sp_reorder)
+        circuit.reset_triton_config()
+        self.assertEqual(circuit.get_triton_config(), tq.TritonConfig(sp_reorder=True, sp_layout="restore"))
+        circuit.set_triton_config(sp_layout="dynamic", sp_product_init=True, max_fusion_gates=0)
+        self.assertTrue(circuit.get_triton_config().sp_product_init)
+        self.assertEqual(circuit.get_triton_config().sp_layout, "dynamic")
+
+    def test_sp_options_do_not_split_local_replay(self):
+        with tq.triton_config(memory_mode="checkpoint"):
+            for cls in (tq.QuantumDevice, tq.NoiseDevice):
+                dev = cls(2)
+                dev.hadamard(0)
+                pending = dev._tq_pending_flush
+                self.assertIsNotNone(pending)
+                with tq.triton_config(sp_product_init=True, sp_reorder=True):
+                    dev.set_triton_config(sp_layout="restore")
+                    dev.hadamard(1)
+                    dev.reset_triton_config()
+                self.assertIs(dev._tq_pending_flush, pending)
+                self.assertEqual(len(pending.ops), 2)
+                dev.flush_pending()
+
+    def test_sp_device_flush_uses_queued_module_settings(self):
+        class Prepare(tq.QuantumModule):
+            def forward(self, dev):
+                dev.hadamard(0)
+                dev.hadamard(1)
+
+        # Isolate the one-shard configuration path without starting a process group.
+        with patch.object(torch.distributed, "is_initialized", return_value=True), \
+                patch.object(torch.distributed, "get_world_size", return_value=1), \
+                patch.object(torch.distributed, "get_rank", return_value=0):
+            dev = tq.QuantumDevice(2, distributed=True, sp_layout="dynamic")
+            Prepare(sp_product_init=True, sp_layout="restore")(dev)
+            self.assertEqual(dev._sp.cfg, tq.TritonConfig(sp_product_init=True, sp_layout="dynamic"))
+            self.assertFalse(dev.get_triton_config().sp_product_init)
+            dev.set_triton_config(sp_product_init=False)
+            self.assertEqual(dev._sp.link.product_gates, 2)
+            self.assertFalse(dev.has_pending)
+            dev.reset_states(1)
+            Prepare(sp_product_init=True)(dev)
+            dev.reset_triton_config()
+            self.assertEqual(dev._sp.link.product_gates, 2)
 
     def test_registry_and_fallback(self):
         self.assertEqual(set(tq.list_triton_gates()), BUILTINS)

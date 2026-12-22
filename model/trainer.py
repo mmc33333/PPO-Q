@@ -44,6 +44,9 @@ class PPO:
                                 ini_method=args.ini_method).to(self.device)
         self.critic = Critic(args.state_dim, [64, 64], nn.Tanh).to(self.device)
         self.state_parallel = getattr(args, "state_parallel", False)
+        policy = {name: getattr(args, name, None) for name in ("sp_product_init", "sp_reorder", "sp_layout")}
+        if any(value is not None for value in policy.values()):
+            self.actor.pqc_layer.set_triton_config(**policy)
         model = ActorCritic(self.actor, self.critic)
         if self.state_parallel:
             # The whole group owns the same samples. Quantum parameter gradients
@@ -390,7 +393,8 @@ def trainer(args, runtime=None, *, output_dir=".", measure=nullcontext, warmup=0
                        num_envs=args.num_envs, n_steps=args.n_steps, local_batch_size=layout.batch_size,
                        replica_max_abs_diff=replica_error,
                        warmup=warmup, elapsed_s=elapsed, steps_per_s=(steps - warmup * args.batch_size) / elapsed,
-                       peak_memory_mib=[item[1].item() for item in timings])
+                       peak_memory_mib=[item[1].item() for item in timings],
+                       **agent.actor.pqc_layer.execution_config(device))
         if sp:
             summary.update(state_parallel_size=runtime.world_size,
                            n_wires=agent.actor.pqc_layer.n_wires, data_parallel_size=1)
