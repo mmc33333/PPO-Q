@@ -6,13 +6,16 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from .triton_kernels import _check_wires, _packed, is_triton_available, triton
+from .triton_reduction import finish_gradient, gradient_buffer
 
 if triton is not None:
     import triton.language as tl
 
-    from .triton_kernels import _pair_indices
+    from .triton_kernels import _group_indices, _pair_indices
+    from .triton_reduction import write_gradient
 
     _ROT_ARGS = ["pair_count", "state_batch_stride", "param_batch_stride", "bit_pos"]
+    _ROT2_ARGS = ["pair_count", "state_batch_stride", "param_batch_stride", "bp0", "bp1"]
     _PAIR_ARGS = ["pair_count", "state_batch_stride", "ry_stride", "rz_stride", "bit_pos"]
     _DIAG_ARGS = ["amp_count", "state_batch_stride", "param_batch_stride", "bp0", "bp1"]
 
@@ -66,10 +69,8 @@ if triton is not None:
         return tl.cos(half), tl.sin(half)
 
     @triton.jit
-    def _accumulate(ptr, contribution, sign, IS_BATCH_PARAM: tl.constexpr):
-        if IS_BATCH_PARAM:
-            ptr = ptr + tl.program_id(1)
-        tl.atomic_add(ptr, sign * tl.sum(contribution, axis=0), sem="relaxed")
+    def _accumulate(ptr, contribution, sign, stride, PARTIALS: tl.constexpr = False):
+        write_gradient(ptr, sign * tl.sum(contribution, axis=0), stride, PARTIALS)
 
     @triton.jit(do_not_specialize=_ROT_ARGS)
     def _tq_rot_1q_fwd_kernel(state, out, theta, pair_count, state_batch_stride,
@@ -87,7 +88,7 @@ if triton is not None:
                               state_batch_stride, param_batch_stride, bit_pos, angle_sign,
                               AXIS: tl.constexpr, NEED_STATE_GRAD: tl.constexpr,
                               NEED_PARAM_GRAD: tl.constexpr, IS_BATCH_PARAM: tl.constexpr,
-                              BLOCK: tl.constexpr):
+                              BLOCK: tl.constexpr, PARTIALS: tl.constexpr = False):
         pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         i, j = _pair_indices(pair, state_batch_stride, bit_pos)
         valid = pair < pair_count
@@ -97,7 +98,112 @@ if triton is not None:
             _store_pair(grad_state, i, j, valid, dx)
         if NEED_PARAM_GRAD:
             x = _load_pair(state, i, j, valid)
-            _accumulate(grad_theta, _generator_grad(dx, x, AXIS), angle_sign, IS_BATCH_PARAM)
+            _accumulate(grad_theta, _generator_grad(dx, x, AXIS), angle_sign,
+                        1 if IS_BATCH_PARAM else 0, PARTIALS)
+
+    @triton.jit
+    def _load_packed_pair(ptr, i, j, valid, ADJACENT: tl.constexpr):
+        # Pack both complex amplitudes when the target is the low bit.
+        if ADJACENT:
+            offsets = ptr + 2 * i[:, None] + tl.arange(0, 4)[None, :]
+            x = tl.load(offsets, valid[:, None], other=0.0)
+            re, im = tl.split(tl.reshape(x, (i.shape[0], 2, 2)))
+            ar, br = tl.split(re)
+            ai, bi = tl.split(im)
+            return ar, ai, br, bi
+        lane = tl.arange(0, 2)[None, :]
+        a = tl.load(ptr + 2 * i[:, None] + lane, valid[:, None], other=0.0)
+        b = tl.load(ptr + 2 * j[:, None] + lane, valid[:, None], other=0.0)
+        ar, ai = tl.split(a)
+        br, bi = tl.split(b)
+        return ar, ai, br, bi
+
+    @triton.jit
+    def _store_packed_pair(ptr, i, j, valid, y, ADJACENT: tl.constexpr):
+        if ADJACENT:
+            offsets = ptr + 2 * i[:, None] + tl.arange(0, 4)[None, :]
+            x = tl.join(tl.join(y[0], y[2]), tl.join(y[1], y[3]))
+            tl.store(offsets, tl.reshape(x, (i.shape[0], 4)), valid[:, None])
+            return
+        lane = tl.arange(0, 2)[None, :]
+        tl.store(ptr + 2 * i[:, None] + lane, tl.join(y[0], y[1]), valid[:, None])
+        tl.store(ptr + 2 * j[:, None] + lane, tl.join(y[2], y[3]), valid[:, None])
+
+    @triton.jit(do_not_specialize=["pair_count", "state_batch_stride", "bit_pos"])
+    def _tq_fixed_1q_kernel(state, out, pair_count, state_batch_stride, bit_pos,
+                            OP: tl.constexpr, ADJACENT: tl.constexpr, BLOCK: tl.constexpr):
+        pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        valid = pair < pair_count
+        i, j = _pair_indices(pair, state_batch_stride, bit_pos)
+        ar, ai, br, bi = _load_packed_pair(state, i, j, valid, ADJACENT)
+        if OP == "hadamard":
+            k = 0.7071067811865476
+            y = ((ar + br) * k, (ai + bi) * k, (ar - br) * k, (ai - bi) * k)
+        elif OP == "paulix":
+            y = (br, bi, ar, ai)
+        elif OP == "pauliy":
+            y = (bi, -br, -ai, ar)
+        elif OP == "conj_y":
+            y = (-bi, br, ai, -ar)
+        else:
+            sr, si = (ar + br) * 0.5, (ai + bi) * 0.5
+            k = 0.5 if OP == "sx" else -0.5
+            dr, di = (ar - br) * k, (ai - bi) * k
+            y = (sr - di, si + dr, sr + di, si - dr)
+        _store_packed_pair(out, i, j, valid, y, ADJACENT)
+
+    @triton.jit(do_not_specialize=_ROT2_ARGS)
+    def _tq_rot_2q_kernel(src, dst, theta, state, grad_theta, pair_count, state_batch_stride,
+                          param_batch_stride, bp0, bp1, angle_sign, OP: tl.constexpr,
+                          GROUPED: tl.constexpr, ADJACENT: tl.constexpr, BACKWARD: tl.constexpr,
+                          STORE_STATE: tl.constexpr, IS_BATCH_PARAM: tl.constexpr,
+                          BLOCK: tl.constexpr, PARTIALS: tl.constexpr = False):
+        pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        valid = pair < pair_count
+        c, s = _half_trig(theta, param_batch_stride, angle_sign)
+        if BACKWARD:
+            s = -s
+        axis: tl.constexpr = 1 if OP == "cry" else 0
+        controlled: tl.constexpr = OP == "crx" or OP == "cry"
+        if GROUPED:
+            # Rotate (00, 01) and (10, 11), swapping the partners for XX and YY.
+            i0, j0, i, j = _group_indices(pair, state_batch_stride, bp0, bp1,
+                                           tl.minimum(bp0, bp1), tl.maximum(bp0, bp1))
+            if OP == "rxx" or OP == "ryy":
+                j0, j = j, j0
+            sign: tl.constexpr = -1 if OP == "ryy" else 1
+            if not controlled or STORE_STATE:
+                y0 = _load_packed_pair(src, i0, j0, valid, False)
+                if not controlled:
+                    y0 = _rotate(y0, c, sign * s, axis)
+                if STORE_STATE:
+                    _store_packed_pair(dst, i0, j0, valid, y0, False)
+            coeff = -1.0 if OP == "rzx" else 1.0
+        else:
+            i, j = _pair_indices(pair, state_batch_stride, bp1)
+            first = (i & (1 << bp0)) != 0
+            if OP == "rxx" or OP == "ryy":
+                j = j ^ (1 << bp0)
+            if controlled:
+                coeff = tl.where(first, 1.0, 0.0)
+                c = tl.where(first, c, 1.0)
+            elif OP == "ryy":
+                coeff = tl.where(first, 1.0, -1.0)
+            elif OP == "rzx":
+                coeff = tl.where(first, -1.0, 1.0)
+            else:
+                coeff = 1.0
+        x = _load_packed_pair(src, i, j, valid, ADJACENT)
+        y = _rotate(x, c, coeff * s, axis)
+        if STORE_STATE:
+            _store_packed_pair(dst, i, j, valid, y, ADJACENT)
+        if BACKWARD:
+            saved = _load_packed_pair(state, i, j, valid, ADJACENT)
+            dt = coeff * _generator_grad(y, saved, axis)
+            if GROUPED and not controlled:
+                saved0 = _load_packed_pair(state, i0, j0, valid, False)
+                dt += sign * _generator_grad(y0, saved0, axis)
+            _accumulate(grad_theta, dt, angle_sign, 1 if IS_BATCH_PARAM else 0, PARTIALS)
 
     @triton.jit(do_not_specialize=_PAIR_ARGS)
     def _tq_ry_rz_fwd_kernel(state, out, ry, rz, pair_count, state_batch_stride,
@@ -119,7 +225,8 @@ if triton is not None:
     def _tq_ry_rz_bwd_kernel(grad_out, grad_state, ry, rz, state, grad_ry, grad_rz,
                              pair_count, state_batch_stride, ry_stride, rz_stride,
                              bit_pos, INVERSE: tl.constexpr, NEED_STATE_GRAD: tl.constexpr,
-                             NEED_RY: tl.constexpr, NEED_RZ: tl.constexpr, BLOCK: tl.constexpr):
+                             NEED_RY: tl.constexpr, NEED_RZ: tl.constexpr, BLOCK: tl.constexpr,
+                             PARTIAL_Y: tl.constexpr = False, PARTIAL_Z: tl.constexpr = False):
         pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         i, j = _pair_indices(pair, state_batch_stride, bit_pos)
         valid = pair < pair_count
@@ -141,11 +248,9 @@ if triton is not None:
                 _store_pair(grad_state, i, j, valid, _rotate(adj, cy, -sy, 1))
         sign = -1.0 if INVERSE else 1.0
         if NEED_RY:
-            ptr_y = grad_ry + tl.program_id(1) * ry_stride
-            tl.atomic_add(ptr_y, sign * tl.sum(_generator_grad(adj, mid, 1), 0), sem="relaxed")
+            _accumulate(grad_ry, _generator_grad(adj, mid, 1), sign, ry_stride, PARTIAL_Y)
         if NEED_RZ:
-            ptr_z = grad_rz + tl.program_id(1) * rz_stride
-            tl.atomic_add(ptr_z, sign * tl.sum(_generator_grad(adj, mid, 2), 0), sem="relaxed")
+            _accumulate(grad_rz, _generator_grad(adj, mid, 2), sign, rz_stride, PARTIAL_Z)
 
     @triton.jit
     def _gather(state, out, src, amp, valid, state_batch_stride):
@@ -254,7 +359,7 @@ if triton is not None:
                                   state_batch_stride, param_batch_stride, bp0, bp1, angle_sign,
                                   OP_KIND: tl.constexpr, NEED_STATE_GRAD: tl.constexpr,
                                   NEED_PARAM_GRAD: tl.constexpr, IS_BATCH_PARAM: tl.constexpr,
-                                  BLOCK: tl.constexpr):
+                                  BLOCK: tl.constexpr, PARTIALS: tl.constexpr = False):
         amp = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         idx = tl.program_id(1).to(tl.int64) * state_batch_stride + amp
         valid = amp < amp_count
@@ -265,9 +370,12 @@ if triton is not None:
             _store_complex(grad_state, idx, valid, dr, di)
         if NEED_PARAM_GRAD:
             xr, xi = _load_complex(state, idx, valid)
-            _accumulate(grad_theta, coeff * (di * xr - dr * xi), angle_sign, IS_BATCH_PARAM)
+            _accumulate(grad_theta, coeff * (di * xr - dr * xi), angle_sign,
+                        1 if IS_BATCH_PARAM else 0, PARTIALS)
 
 
+FIXED_1Q_ARITY = {"hadamard": 1, "paulix": 1, "pauliy": 1, "sx": 1, "sxdg": 1}
+ROT_2Q_ARITY = {"crx": 2, "cry": 2, "rxx": 2, "ryy": 2, "rzx": 2}
 FIXED_DIAG_ARITY = {"pauliz": 1, "s": 1, "sdg": 1, "t": 1, "tdg": 1,
                     "cz": 2, "cs": 2, "csdg": 2, "ccz": 3}
 PARAM_DIAG_ARITY = {"rz": 1, "phaseshift": 1, "u1": 1, "rzz": 2,
@@ -331,7 +439,8 @@ def _n_qubit(state, density=False):
 
 
 def _bits(state, wires):
-    return tuple(state.ndim - 2 - w for w in wires)
+    # _check_wires accepts NumPy integers. Triton expects Python scalar arguments.
+    return tuple(state.ndim - 2 - int(w) for w in wires)
 
 
 def can_use_triton_tier2_angle(theta, state) -> bool:
@@ -354,14 +463,22 @@ def _angle(theta, state):
     return _packed(theta.reshape(-1).to(device=state.device, dtype=torch.float32))
 
 
+def _block_config(count):
+    return (16, 1) if count <= 16 else (64, 2) if count <= 64 else (256, 4)
+
+
+def _gradient_grid(state, divisor):
+    count = (1 << (state.ndim - 1)) // divisor
+    block, _ = _block_config(count)
+    return triton.cdiv(count, block), state.shape[0]
+
+
 def _launch(kernel, state, out, divisor, pointers, args, *, block=None, warps=None,
             num_stages=None, **options):
     if state.shape[0]:
         stride = 1 << (state.ndim - 1)
         count = stride // divisor
-        default_block, default_warps = (
-            (16, 1) if count <= 16 else (64, 2) if count <= 64 else (256, 4)
-        )
+        default_block, default_warps = _block_config(count)
         block = default_block if block is None else block
         warps = default_warps if warps is None else warps
         if num_stages is not None:
@@ -381,26 +498,50 @@ def _angle_kernel(rot, backward):
 def _apply_angle(state, theta, bits, op, sign, *, backward=False, saved_state=None,
                  need_state=True):
     rot = op in ("rx", "ry")
-    options = {"AXIS": int(op == "ry")} if rot else {"OP_KIND": _PARAM_KIND[op]}
+    rot2 = op in ROT_2Q_ARITY
     batch_param = theta.numel() > 1
     args = (int(batch_param), *bits, sign)
     out = torch.empty_like(state) if need_state else None
-    grad_theta = None
-    pointers = (theta,)
+    # Grouped two-wire programs process four amplitudes per lane. Size the
+    # partial buffer from the same divisor used for the actual launch.
+    grouped = rot2 and state.numel() >= (1 << 22)
+    divisor = 4 if grouped else 2 if rot or rot2 else 1
+    grad_theta, partials = None, False
     if backward:
-        grad_theta = torch.zeros_like(theta)
-        pointers += (torch.view_as_real(saved_state), grad_theta)
-        options.update(NEED_STATE_GRAD=need_state, NEED_PARAM_GRAD=True, IS_BATCH_PARAM=batch_param)
-    _launch(_angle_kernel(rot, backward), state, out if need_state else state,
-            2 if rot else 1, pointers, args, **options)
-    return out, grad_theta
+        grad_theta, partials = gradient_buffer(theta, _gradient_grid(state, divisor), batch_param)
+    if rot2:
+        symmetric = op in ("rxx", "ryy")
+        # Pair across the larger stride so neighboring lanes access contiguous amplitudes.
+        if symmetric and bits[0] > bits[1]:
+            args = (int(batch_param), bits[1], bits[0], sign)
+        adjacent = not grouped and not symmetric and bits[1] == 0 and state.ndim > 9
+        saved = torch.view_as_real(saved_state) if backward else None
+        _launch(_tq_rot_2q_kernel, state, out if need_state else state, divisor,
+                (theta, saved, grad_theta), args, OP=op, BACKWARD=backward,
+                GROUPED=grouped, ADJACENT=adjacent, STORE_STATE=need_state,
+                IS_BATCH_PARAM=batch_param, PARTIALS=partials)
+    else:
+        options = {"AXIS": int(op == "ry")} if rot else {"OP_KIND": _PARAM_KIND[op]}
+        pointers = (theta,)
+        if backward:
+            pointers += (torch.view_as_real(saved_state), grad_theta)
+            options.update(NEED_STATE_GRAD=need_state, NEED_PARAM_GRAD=True,
+                           IS_BATCH_PARAM=batch_param, PARTIALS=partials)
+        _launch(_angle_kernel(rot, backward), state, out if need_state else state,
+                divisor, pointers, args, **options)
+    return out, finish_gradient(grad_theta, theta, partials)
 
 
 def triton_angle_bwd_direct(state_in, theta, grad_out, wires, op, inverse=False,
                             need_state_grad=True):
     """Apply an angle gate's VJP and restore the original parameter layout."""
     rot = op in ("rx", "ry")
-    arity = 1 if rot else _gate_arity(op, PARAM_DIAG_ARITY)
+    if rot:
+        arity = 1
+    elif op in ROT_2Q_ARITY:
+        arity = ROT_2Q_ARITY[op]
+    else:
+        arity = _gate_arity(op, PARAM_DIAG_ARITY)
     wires = _wires(wires, _n_qubit(state_in), arity)
     if (grad_out.shape != state_in.shape or grad_out.dtype != state_in.dtype
             or grad_out.device != state_in.device):
@@ -480,6 +621,23 @@ def _pair_forward(state, ry, rz, bit, inverse):
     return out
 
 
+def _pair_backward(state, ry, rz, grad_out, bit, inverse, need_state, need_ry, need_rz):
+    """Shared by autograd and adjoint replay. Either angle can be shared or batched."""
+    if not (need_ry or need_rz):
+        return _pair_forward(grad_out, ry, rz, bit, not inverse), None, None
+    dx = torch.empty_like(grad_out) if need_state else None
+    grid = _gradient_grid(grad_out, 2)
+    by, bz = ry.numel() > 1, rz.numel() > 1
+    dy, py = gradient_buffer(ry, grid, by) if need_ry else (None, False)
+    dz, pz = gradient_buffer(rz, grid, bz) if need_rz else (None, False)
+    pointers = (ry, rz, torch.view_as_real(state), dy if need_ry else ry, dz if need_rz else rz)
+    extra = {"warps": 2, "num_stages": 2} if (1 << (grad_out.ndim - 2)) >= 65536 else {}
+    _launch(_tq_ry_rz_bwd_kernel, grad_out, dx if need_state else grad_out, 2,
+            pointers, (int(by), int(bz), bit), INVERSE=inverse, NEED_STATE_GRAD=need_state,
+            NEED_RY=need_ry, NEED_RZ=need_rz, PARTIAL_Y=py, PARTIAL_Z=pz, **extra)
+    return dx, finish_gradient(dy, ry, py), finish_gradient(dz, rz, pz)
+
+
 class _ApplyRyRz(torch.autograd.Function):
     @staticmethod
     def forward(ctx, state, ry, rz, bit, inverse):
@@ -498,19 +656,8 @@ class _ApplyRyRz(torch.autograd.Function):
         if not (need_state or need_ry or need_rz):
             return None, None, None, None, None
         ry, rz, *saved = ctx.saved_tensors
-        grad_out = _packed(grad_out)
-        if not (need_ry or need_rz):
-            return _pair_forward(grad_out, ry, rz, ctx.bit, not ctx.inverse), None, None, None, None
-        dx = torch.empty_like(grad_out) if need_state else None
-        dy = torch.zeros_like(ry) if need_ry else None
-        dz = torch.zeros_like(rz) if need_rz else None
-        pointers = (ry, rz, torch.view_as_real(saved[0]),
-                    dy if need_ry else ry, dz if need_rz else rz)
-        args = (int(ry.numel() > 1), int(rz.numel() > 1), ctx.bit)
-        extra = {"warps": 2, "num_stages": 2} if (1 << (grad_out.ndim - 1)) // 2 >= 65536 else {}
-        _launch(_tq_ry_rz_bwd_kernel, grad_out, dx if need_state else grad_out, 2,
-                pointers, args, INVERSE=ctx.inverse, NEED_STATE_GRAD=need_state,
-                NEED_RY=need_ry, NEED_RZ=need_rz, **extra)
+        dx, dy, dz = _pair_backward(saved[0] if saved else None, ry, rz, _packed(grad_out),
+                                    ctx.bit, ctx.inverse, need_state, need_ry, need_rz)
         return dx, dy, dz, None, None
 
 
@@ -525,19 +672,9 @@ def triton_ry_rz_pair_bwd_direct(state_in, ry_theta, rz_theta, grad_out, wire, i
     if not (need_state_grad or need_ry or need_rz):
         return None, None, None
     ry, rz = _angle(ry_theta, state_in), _angle(rz_theta, state_in)
-    grad_out = _packed(grad_out)
-    if not (need_ry or need_rz):
-        return _pair_forward(grad_out, ry, rz, bit, not inverse), None, None
-    dx = torch.empty_like(grad_out) if need_state_grad else None
-    dy = torch.zeros_like(ry) if need_ry else None
-    dz = torch.zeros_like(rz) if need_rz else None
-    pointers = (ry, rz, torch.view_as_real(_packed(state_in)),
-                dy if need_ry else ry, dz if need_rz else rz)
-    args = (int(ry.numel() > 1), int(rz.numel() > 1), bit)
-    extra = {"warps": 2, "num_stages": 2} if (1 << (grad_out.ndim - 1)) // 2 >= 65536 else {}
-    _launch(_tq_ry_rz_bwd_kernel, grad_out, dx if need_state_grad else grad_out, 2,
-            pointers, args, INVERSE=inverse, NEED_STATE_GRAD=need_state_grad,
-            NEED_RY=need_ry, NEED_RZ=need_rz, **extra)
+    state = _packed(state_in) if need_ry or need_rz else None
+    dx, dy, dz = _pair_backward(state, ry, rz, _packed(grad_out), bit, inverse,
+                                need_state_grad, need_ry, need_rz)
     return (dx, dy.reshape(ry_theta.shape).to(ry_theta) if need_ry else None,
             dz.reshape(rz_theta.shape).to(rz_theta) if need_rz else None)
 
@@ -561,7 +698,12 @@ def triton_apply_ry_rz_pair_density(density, ry_theta, rz_theta, wire, inverse=F
 
 def _fixed_forward(state, bits, op, inverse):
     out = torch.empty_like(state)
-    if op == "cnot":
+    if op in FIXED_1Q_ARITY or op == "conj_y":
+        if inverse and op in ("sx", "sxdg"):
+            op = "sxdg" if op == "sx" else "sx"
+        _launch(_tq_fixed_1q_kernel, state, out, 2, (), bits, OP=op,
+                ADJACENT=bits[0] == 0 and state.ndim > 9)
+    elif op == "cnot":
         _launch(_tq_cx_kernel, state, out, 1, (), bits)
     elif op == "swap":
         _launch(_tq_swap_kernel, state, out, 1, (), bits)
@@ -593,8 +735,17 @@ def _fixed_gate(state, wires, op, arity, inverse, density):
     out = _ApplyFixed.apply(state, _bits(state, wires), op, inverse)
     if density:
         bra = _bits(state, (n + w for w in wires))
-        out = _ApplyFixed.apply(out, bra, op, not inverse)
+        bra_op = "conj_y" if op == "pauliy" else op
+        out = _ApplyFixed.apply(out, bra, bra_op, not inverse)
     return out
+
+
+def triton_apply_fixed_1q(state, wires, op, inverse=False):
+    return _fixed_gate(state, wires, op, _gate_arity(op, FIXED_1Q_ARITY), inverse, False)
+
+
+def triton_apply_fixed_1q_density(density, wires, op, inverse=False):
+    return _fixed_gate(density, wires, op, _gate_arity(op, FIXED_1Q_ARITY), inverse, True)
 
 
 def triton_apply_cnot(state, wires, inverse=False):
@@ -671,24 +822,32 @@ def triton_apply_fixed_diag_density(density, wires, op, inverse=False):
     return _fixed_gate(density, wires, op, _gate_arity(op, FIXED_DIAG_ARITY), inverse, True)
 
 
-def _param_diag(state, theta, wires, op, inverse, density):
+def _param_gate(state, theta, wires, op, arity, inverse, density):
     n = _n_qubit(state, density)
-    wires = _wires(wires, n, _gate_arity(op, PARAM_DIAG_ARITY))
+    wires = _wires(wires, n, arity)
     theta = _angle(theta, state)
     pad = (0,) * (2 - len(wires))
     out = _ApplyAngle.apply(state, theta, _bits(state, wires) + pad, op, inverse)
     if density:
         bra = _bits(state, (n + w for w in wires))
-        out = _ApplyAngle.apply(out, theta, bra + pad, op, not inverse)
+        out = _ApplyAngle.apply(out, theta, bra + pad, op, inverse if op == "cry" else not inverse)
     return out
 
 
+def triton_apply_rot_2q(state, theta, wires, op, inverse=False):
+    return _param_gate(state, theta, wires, op, _gate_arity(op, ROT_2Q_ARITY), inverse, False)
+
+
+def triton_apply_rot_2q_density(density, theta, wires, op, inverse=False):
+    return _param_gate(density, theta, wires, op, _gate_arity(op, ROT_2Q_ARITY), inverse, True)
+
+
 def triton_apply_param_diag(state, theta, wires, op, inverse=False):
-    return _param_diag(state, theta, wires, op, inverse, False)
+    return _param_gate(state, theta, wires, op, _gate_arity(op, PARAM_DIAG_ARITY), inverse, False)
 
 
 def triton_apply_param_diag_density(density, theta, wires, op, inverse=False):
-    return _param_diag(density, theta, wires, op, inverse, True)
+    return _param_gate(density, theta, wires, op, _gate_arity(op, PARAM_DIAG_ARITY), inverse, True)
 
 
 __all__ = [
@@ -696,6 +855,8 @@ __all__ = [
     "triton_angle_bwd_direct",
     "triton_ry_rz_pair_bwd_direct",
     "triton_apply_rot_1q", "triton_apply_rot_1q_density",
+    "triton_apply_rot_2q", "triton_apply_rot_2q_density",
+    "triton_apply_fixed_1q", "triton_apply_fixed_1q_density",
     "triton_apply_ry_rz_pair", "triton_apply_ry_rz_pair_density",
     "triton_apply_cnot", "triton_apply_cnot_density",
     "triton_apply_swap", "triton_apply_swap_density",

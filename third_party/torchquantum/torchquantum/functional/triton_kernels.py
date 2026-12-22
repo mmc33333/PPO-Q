@@ -6,11 +6,7 @@ from typing import Sequence
 import torch
 from torch.autograd.function import once_differentiable
 
-try:
-    import triton
-    import triton.language as tl
-except (ImportError, OSError):
-    triton = None
+from .triton_reduction import finish_gradient, gradient_buffer, triton
 
 
 def is_triton_available() -> bool:
@@ -19,6 +15,8 @@ def is_triton_available() -> bool:
 
 
 if triton is not None:
+    import triton.language as tl
+    from .triton_reduction import write_gradient
 
     @triton.jit
     def _pair_indices(pair, state_batch_stride, bit_pos):
@@ -78,7 +76,7 @@ if triton is not None:
     def _gate_backward(state, mat, grad_out, grad_state, grad_mat, indices,
                        valid, mat_batch_stride, D: tl.constexpr,
                        NEED_STATE_GRAD: tl.constexpr, NEED_MAT_GRAD: tl.constexpr,
-                       IS_BATCH_MAT: tl.constexpr):
+                       IS_BATCH_MAT: tl.constexpr, PARTIALS: tl.constexpr):
         gr, gi = _load_amplitudes(grad_out, indices, valid, D)
         batch = tl.program_id(1)
         if NEED_STATE_GRAD:
@@ -86,17 +84,15 @@ if triton is not None:
             _store_matvec(m, grad_state, indices, valid, gr, gi, D, True)
         if NEED_MAT_GRAD:
             xr, xi = _load_amplitudes(state, indices, valid, D)
-            dm = grad_mat
-            if IS_BATCH_MAT:
-                dm = grad_mat + batch * (2 * D * D)
+            width: tl.constexpr = 2 * D * D
+            stride: tl.constexpr = width if IS_BATCH_MAT else 0
             for r in tl.static_range(D):
                 for c in tl.static_range(D):
                     # dM[r,c] = sum g[r] * conj(x[c]) over this block.
-                    p = dm + 2 * (r * D + c)
                     dr = tl.sum(gr[r] * xr[c] + gi[r] * xi[c], axis=0)
                     di = tl.sum(gi[r] * xr[c] - gr[r] * xi[c], axis=0)
-                    tl.atomic_add(p, dr, sem="relaxed")
-                    tl.atomic_add(p + 1, di, sem="relaxed")
+                    write_gradient(grad_mat, dr, stride, PARTIALS, width, 2 * (r * D + c))
+                    write_gradient(grad_mat, di, stride, PARTIALS, width, 2 * (r * D + c) + 1)
 
     @triton.jit(do_not_specialize=["bit_pos"])
     def _tq_1q_fwd_kernel(state, mat, out, pair_count, state_batch_stride,
@@ -112,12 +108,13 @@ if triton is not None:
     def _tq_1q_bwd_kernel(state, mat, grad_out, grad_state, grad_mat, pair_count,
                           state_batch_stride, mat_batch_stride, bit_pos,
                           BLOCK: tl.constexpr, NEED_STATE_GRAD: tl.constexpr,
-                          NEED_MAT_GRAD: tl.constexpr, IS_BATCH_MAT: tl.constexpr):
+                          NEED_MAT_GRAD: tl.constexpr, IS_BATCH_MAT: tl.constexpr,
+                          PARTIALS: tl.constexpr = False):
         pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         indices = _pair_indices(pair, state_batch_stride, bit_pos)
         _gate_backward(state, mat, grad_out, grad_state, grad_mat, indices,
                        pair < pair_count, mat_batch_stride, 2,
-                       NEED_STATE_GRAD, NEED_MAT_GRAD, IS_BATCH_MAT)
+                       NEED_STATE_GRAD, NEED_MAT_GRAD, IS_BATCH_MAT, PARTIALS)
 
     @triton.jit(do_not_specialize=["bp0", "bp1", "lo_bp", "hi_bp"])
     def _tq_2q_fwd_kernel(state, mat, out, group_count, state_batch_stride,
@@ -133,12 +130,13 @@ if triton is not None:
     def _tq_2q_bwd_kernel(state, mat, grad_out, grad_state, grad_mat, group_count,
                           state_batch_stride, mat_batch_stride, bp0, bp1, lo_bp, hi_bp,
                           BLOCK: tl.constexpr, NEED_STATE_GRAD: tl.constexpr,
-                          NEED_MAT_GRAD: tl.constexpr, IS_BATCH_MAT: tl.constexpr):
+                          NEED_MAT_GRAD: tl.constexpr, IS_BATCH_MAT: tl.constexpr,
+                          PARTIALS: tl.constexpr = False):
         group = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         indices = _group_indices(group, state_batch_stride, bp0, bp1, lo_bp, hi_bp)
         _gate_backward(state, mat, grad_out, grad_state, grad_mat, indices,
                        group < group_count, mat_batch_stride, 4,
-                       NEED_STATE_GRAD, NEED_MAT_GRAD, IS_BATCH_MAT)
+                       NEED_STATE_GRAD, NEED_MAT_GRAD, IS_BATCH_MAT, PARTIALS)
 
 
 def _check_wires(wires, n_wires):
@@ -225,22 +223,24 @@ def _unitary_backward(state, mat, grad_out, bits, need_state, need_mat):
         return _forward(grad_out, adjoint, bits), None
 
     grad_state = torch.empty_like(state) if need_state else None
-    grad_mat = torch.zeros_like(mat)
-    if state.shape[0]:
-        grid, args, options = _launch_config(state, mat, bits)
+    if not state.shape[0]:
+        return grad_state, torch.zeros_like(mat)
+    grid, args, options = _launch_config(state, mat, bits)
+    batched = mat.ndim == 3 and mat.shape[0] > 1
+    real_mat = torch.view_as_real(mat)
+    dm, partials = gradient_buffer(real_mat, grid, batched)
+    with torch.cuda.device(state.device):
         kernel = _tq_1q_bwd_kernel if len(bits) == 1 else _tq_2q_bwd_kernel
         grad_out_real = torch.view_as_real(grad_out.flatten(1))
         grad_state_real = (
             torch.view_as_real(grad_state.flatten(1)) if need_state else grad_out_real
         )
-        with torch.cuda.device(state.device):
-            kernel[grid](
-                torch.view_as_real(state.flatten(1)), torch.view_as_real(mat),
-                grad_out_real, grad_state_real, torch.view_as_real(grad_mat), *args,
-                NEED_STATE_GRAD=need_state, NEED_MAT_GRAD=True,
-                IS_BATCH_MAT=mat.ndim == 3 and mat.shape[0] > 1, **options,
-            )
-    return grad_state, grad_mat
+        kernel[grid](
+            torch.view_as_real(state.flatten(1)), real_mat, grad_out_real, grad_state_real,
+            dm, *args, NEED_STATE_GRAD=need_state, NEED_MAT_GRAD=True,
+            IS_BATCH_MAT=batched, PARTIALS=partials, **options,
+        )
+    return grad_state, torch.view_as_complex(finish_gradient(dm, real_mat, partials))
 
 
 def triton_unitary_bwd_direct(state_in, mat, grad_out, wires, need_state_grad=True,

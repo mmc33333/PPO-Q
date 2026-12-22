@@ -7,6 +7,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from .triton_kernels import _packed, is_triton_available, triton
+from .triton_reduction import MAX_ATOMIC_BLOCKS
 from .triton_tier2_gates import _bits, _wires
 
 OP_H, OP_X, OP_Y, OP_Z, OP_S, OP_T = range(6)
@@ -163,7 +164,8 @@ if triton is not None:
     def _tq_small_tape_bwd_kernel(final_state, grad_out, grad_state, meta, shared, batch,
                                   grad_shared, grad_batch, B, n_ops, TILE_B: tl.constexpr,
                                   N_DIM: tl.constexpr, NEED_STATE_GRAD: tl.constexpr,
-                                  NEED_SHARED: tl.constexpr, NEED_BATCH: tl.constexpr):
+                                  NEED_SHARED: tl.constexpr, NEED_BATCH: tl.constexpr,
+                                  GROUP_SIZE: tl.constexpr = 0):
         b = tl.program_id(0).to(tl.int64) * TILE_B + tl.arange(0, TILE_B)
         amp = tl.arange(0, N_DIM)
         idx = b[:, None] * N_DIM + amp[None, :]
@@ -185,7 +187,13 @@ if triton is not None:
                         if NEED_SHARED:
                             dt = _angle_gradient(pr, pi, lr, li, amp, op, b0, b1, inv, TILE_B, N_DIM)
                             total = tl.sum(tl.where(valid, dt, 0.0), axis=0)
-                            tl.atomic_add(grad_shared + slot, total)
+                            # A slot can appear repeatedly on the same tape. Retain
+                            # all contributions while bounding cross-program contention.
+                            dest = grad_shared + slot
+                            if GROUP_SIZE:
+                                groups = tl.cdiv(tl.num_programs(0), GROUP_SIZE)
+                                dest = grad_shared + slot.to(tl.int64) * groups + tl.program_id(0) // GROUP_SIZE
+                            tl.atomic_add(dest, total)
                 pr, pi = _apply_op_2d(pr, pi, amp, op, b0, b1, inv ^ 1, theta, TILE_B, N_DIM)
             lr, li = _apply_op_2d(lr, li, amp, op, b0, b1, inv ^ 1, theta, TILE_B, N_DIM)
         if NEED_STATE_GRAD:
@@ -279,6 +287,7 @@ def triton_apply_cz_sequence_density(density, wire_pairs) -> torch.Tensor:
 @lru_cache(maxsize=512)
 def _tape_metadata(device, key, rows, n_wires, n_shared, n_batch):
     batch_slots = set()
+    shared_uses = {}
     validated = []
     for row in rows:
         if len(row) != 5 or not all(isinstance(x, Integral) for x in row):
@@ -301,12 +310,21 @@ def _tape_metadata(device, key, rows, n_wires, n_shared, n_batch):
                 if slot in batch_slots:
                     raise ValueError("each batched operation needs its own packed parameter row")
                 batch_slots.add(slot)
+            else:
+                shared_uses[slot] = shared_uses.get(slot, 0) + 1
         elif slot != -1 or flags & 2:
             raise ValueError("fixed gates require slot -1 and no batch parameter flag")
         validated.append((op, b0, b1, slot, flags))
     with torch.inference_mode(False):
         meta = torch.tensor(validated, dtype=torch.int32, device=device).reshape(-1, 5)
-    return meta, len(batch_slots) == n_batch
+    # A program emits one add for each use of a shared slot on this tape.
+    # Cache the group size with the CPU metadata to avoid reading the device.
+    group_size = max(1, MAX_ATOMIC_BLOCKS // max(shared_uses.values(), default=1))
+    return meta, (len(batch_slots) == n_batch, group_size)
+
+
+def _backward_tile(dim):
+    return 4 if dim <= 16 else min(8, 256 // dim)
 
 
 def _tape_launch(kernel, state, meta, pointers, *, is_backward: bool = False, **options):
@@ -314,11 +332,8 @@ def _tape_launch(kernel, state, meta, pointers, *, is_backward: bool = False, **
     if B:
         dim = 1 << (state.ndim - 1)
         if is_backward:
-            if dim <= 16:
-                tile, warps = 4, 4
-            else:
-                tile = min(8, 256 // dim)
-                warps = 4 if tile * dim >= 128 else 2
+            tile = _backward_tile(dim)
+            warps = 4 if dim <= 16 or tile * dim >= 128 else 2
             options.setdefault("num_stages", 1)
         elif dim <= 16:
             tile, warps = 16, 8
@@ -342,9 +357,9 @@ def _tape_forward(state, meta, shared, batch):
 
 class _ApplySmallTape(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, state, meta, shared, batch, all_batch_slots_used):
+    def forward(ctx, state, meta, shared, batch, reduction_info):
         out = _tape_forward(state, meta, shared, batch)
-        ctx.all_batch_slots_used = all_batch_slots_used
+        ctx.all_batch_slots_used, ctx.group_size = reduction_info
         need_angles = ((shared.requires_grad and shared.numel() > 0)
                        or (batch.requires_grad and batch.numel() > 0))
         ctx.save_for_backward(meta, shared, batch, out if need_angles else None)
@@ -357,7 +372,12 @@ class _ApplySmallTape(torch.autograd.Function):
         need_state, _, need_shared, need_batch, _ = ctx.needs_input_grad
         grad_out = _packed(grad_out)
         dx = torch.empty_like(grad_out) if need_state else None
-        ds = torch.zeros_like(shared) if need_shared else None
+        # Use one FP32 per group and slot, including zeroes for unused slots.
+        groups = 1
+        if need_shared and shared.numel():
+            tile = _backward_tile(1 << (grad_out.ndim - 1))
+            groups = max(1, triton.cdiv(len(grad_out), tile * ctx.group_size))
+        ds = shared.new_zeros((shared.numel(), groups)) if need_shared else None
         db = None
         if need_batch:
             db = (torch.empty_like(batch) if ctx.all_batch_slots_used else torch.zeros_like(batch))
@@ -368,7 +388,10 @@ class _ApplySmallTape(torch.autograd.Function):
                     ds if need_shared else shared, db if need_batch else batch)
         _tape_launch(_tq_small_tape_bwd_kernel, grad_out, meta, pointers, is_backward=True,
                      NEED_STATE_GRAD=need_state, NEED_SHARED=need_shared and shared.numel() > 0,
-                     NEED_BATCH=need_batch and batch.numel() > 0)
+                     NEED_BATCH=need_batch and batch.numel() > 0,
+                     GROUP_SIZE=ctx.group_size if groups > 1 else 0)
+        if need_shared:
+            ds = ds.sum(1) if groups > 1 else ds.reshape_as(shared)
         return dx, None, ds, db, None
 
 
@@ -400,12 +423,12 @@ def triton_apply_small_tape(state, ops_meta_key, ops_meta_rows, shared_params,
             raise ValueError("tensor tape metadata must have shape [n_ops, 5] on the CPU")
         ops_meta_rows = ops_meta_rows.tolist()
     rows = tuple(tuple(row) for row in ops_meta_rows)
-    meta, all_used = _tape_metadata(state.device, ops_meta_key, rows, n,
-                                    shared_params.shape[0], batch_params.shape[0])
+    meta, reduction_info = _tape_metadata(state.device, ops_meta_key, rows, n,
+                                         shared_params.shape[0], batch_params.shape[0])
     shared, batch = _packed(shared_params), _packed(batch_params)
     if not torch.is_grad_enabled():
         return _tape_forward(state, meta, shared, batch)
-    return _ApplySmallTape.apply(state, meta, shared, batch, all_used)
+    return _ApplySmallTape.apply(state, meta, shared, batch, reduction_info)
 
 
 __all__ = [
