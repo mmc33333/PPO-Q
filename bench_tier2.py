@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import sys
 import time
 from contextlib import redirect_stdout
 from importlib import import_module
@@ -14,6 +15,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "third_party" / "torchquantum"))
 from bench_3q_bmm import random_density, random_state
 from bench_accuracy_v2 import max_errors, native_density, native_gate, native_reference, run, worst
 
@@ -29,9 +31,27 @@ HOTSPOTS = ("ry", "rz", "rx", "cz", "cnot", "swap", "rzz",
             "crx", "cry", "rxx", "ryy", "rzx", "MeasureAll", "cx_sequence")
 LAYER_SIZES = ((4, 256), (8, 256), (10, 256), (12, 256), (14, 64),
                (14, 256), (16, 64), (18, 16), (19, 16))
+# Public device name -> (wires, real angles per sample). Use the same shapes
+# for the CPU reference, the specialized path and the timed matrix baseline.
+PLUGIN_GATES = {
+    "cy": (2, 0), "ch": (2, 0), "csx": (2, 0), "iswap": (2, 0), "sswap": (2, 0),
+    "c3x": (4, 0), "c4x": (5, 0), "u2": (1, 2), "u3": (1, 3), "rot": (1, 3),
+    "cu2": (2, 2), "cu3": (2, 3), "crot": (2, 3),
+}
+
+
+def angle_count(name):
+    if name in PLUGIN_GATES:
+        return PLUGIN_GATES[name][1]
+    return int(name in ROTATIONS + DIAGONAL)
 
 
 def gate_wires(name, n):
+    if name in PLUGIN_GATES:
+        arity, _ = PLUGIN_GATES[name]
+        if n < arity:
+            raise ValueError(f"{name} needs at least {arity} wires")
+        return [n - 1, *range(arity - 1)]
     if name == "ccz":
         return [n - 1, 0, 1]
     if name in ("cz", "cs", "csdg", "rzz", "crz", "cu1", "crx", "cry", "rxx", "ryy", "rzx", *PERMUTATIONS):
@@ -154,9 +174,15 @@ class Measurement(nn.Module):
 
 
 def gate_cases():
-    for suite, names, pure_sizes in ((1, ROTATIONS, (4, 8, 12)), (2, FIXED, (4, 8)),
-                                     (2, DIAGONAL, (4, 8, 12)), (3, PERMUTATIONS, (4, 8, 12))):
-        for kind, sizes, batch in (("state", pure_sizes, 16), ("density", (3, 4), 8)):
+    suites = (
+        (1, ROTATIONS, (4, 8, 12), (3, 4)),
+        (2, FIXED, (4, 8), (3, 4)),
+        (2, DIAGONAL, (4, 8, 12), (3, 4)),
+        (3, PERMUTATIONS, (4, 8, 12), (3, 4)),
+        (6, PLUGIN_GATES, (5, 8, 12), (5, 6)),  # C4X requires five wires.
+    )
+    for suite, names, pure_sizes, density_sizes in suites:
+        for kind, sizes, batch in (("state", pure_sizes, 16), ("density", density_sizes, 8)):
             for n in sizes:
                 torch.manual_seed(42 + n)
                 initial = random_state(n, batch) if kind == "state" else random_density(n, batch)
@@ -164,11 +190,11 @@ def gate_cases():
                     orders = [gate_wires(name, n)]
                     if name in PERMUTATIONS and kind == "state":
                         orders = [w for w in ([0, 1], [3, 0], [7, 2]) if max(w) < n]
-                    train_gate = name in ROTATIONS + DIAGONAL
+                    width = angle_count(name)
                     for wires in orders:
-                        for layout in (("shared", "batch") if train_gate else ("upstream",)):
-                            angles = torch.randn(1 if layout == "shared" else batch, 1)
-                            inputs = {kind: initial, ("params" if train_gate else "upstream"): angles}
+                        for layout in (("shared", "batch") if width else ("upstream",)):
+                            angles = torch.randn(1 if layout == "shared" else batch, width or 1)
+                            inputs = {kind: initial, ("params" if width else "upstream"): angles}
                             for inverse in (False, True):
                                 meta = dict(suite=suite, case=name, n_wires=n, batch_size=batch,
                                             kind=kind, wires=wires, layout=layout, inverse=inverse)
@@ -262,8 +288,9 @@ def hotspot_step(name, n, batch, device, cx_kernel):
     qdev = tq.QuantumDevice(n_wires=n, bsz=1, device=device)
     wires = gate_wires(name, n)
     params = None
-    if name in ROTATIONS + DIAGONAL:
-        params = torch.randn(batch, 1, device=device, requires_grad=True)
+    width = angle_count(name)
+    if width:
+        params = torch.randn(batch, width, device=device, requires_grad=True)
     if name == "MeasureAll":
         measure = tq.MeasureAll(tq.PauliZ)
         probe = torch.randn(batch, n, device=device)
@@ -323,7 +350,10 @@ def benchmark_suite(args, device, kernels, unavailable):
             print(f"  Direct {name} unavailable: {reason}")
     rows = []
     for part, names, sizes in (("A", ("PQCLayer",), LAYER_SIZES),
-                               ("B", HOTSPOTS, ((4, 256), (14, 256)))):
+                               ("B", HOTSPOTS, ((4, 256), (14, 256))),
+                               ("C", PLUGIN_GATES, ((6, 256), (12, 128), (14, 256)))):
+        if part not in args.bench_parts:
+            continue
         print(f"Part {part}")
         print(f"{'Case':<15} {'Q':>2} {'Batch':>5} {'Tier 1 ms':>10} {'Peak MB':>9} "
               f"{'Tier 2 ms':>10} {'Peak MB':>9} {'Speedup':>9}  Status (T1/T2)")
@@ -361,6 +391,8 @@ def benchmark_suite(args, device, kernels, unavailable):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("accuracy", "bench", "all"), default="all")
+    parser.add_argument("--bench-parts", nargs="+", choices=("A", "B", "C"), default=["A", "B", "C"],
+                        help="Time PQCLayer (A), existing hotspots (B), or registered plugins (C).")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--tol", type=float, default=1e-5)
     parser.add_argument("--warmup", type=int, default=5)
@@ -374,7 +406,7 @@ def main():
 
     device = torch.device(args.device)
     report = dict(mode=args.mode, device=str(device), backend="triton", tol=args.tol,
-                  warmup=args.warmup, iters=args.iters)
+                  warmup=args.warmup, iters=args.iters, bench_parts=args.bench_parts)
     with patch.dict(os.environ, TQ_COMPLEX_BACKEND="triton", TQ_TRITON_TIER2="1"):
         kernels, unavailable = direct_kernels(device)
         report["unavailable_direct_kernels"] = unavailable

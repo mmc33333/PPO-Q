@@ -436,6 +436,10 @@ def apply_unitary_density_bmm(density, mat, wires):
 
 
 _MATRIX_PARAMS = {"qubitunitary", "qubitunitaryfast", "qubitunitarystrict"}
+_ANGLE_COUNTS = {
+    "r": 2, "u2": 2, "cu2": 2, "xxminyy": 2, "xxplusyy": 2,
+    "u3": 3, "cu3": 3, "rot": 3, "crot": 3, "cu": 4,
+}
 
 
 def _format_gate_params(name, params):
@@ -443,6 +447,10 @@ def _format_gate_params(name, params):
         return None
     if name in _MATRIX_PARAMS:
         return params.unsqueeze(0) if params.ndim == 2 else params
+    # Support one vector of angles from the functional API and the
+    # column vector passed by Operator.forward for the same gate.
+    if name in _ANGLE_COUNTS and params.numel() == _ANGLE_COUNTS[name]:
+        return params.reshape(1, -1)
     if params.ndim < 2:
         return params.reshape(-1, 1)
     return params
@@ -529,6 +537,8 @@ def gate_wrapper(
     """
     if params is not None and not isinstance(params, torch.Tensor):
         params = torch.tensor(params, dtype=C_DTYPE if name in _MATRIX_PARAMS else F_DTYPE)
+    if isinstance(wires, np.integer):
+        wires = int(wires)
     wires = [wires] if isinstance(wires, int) else wires
 
     if q_device.record_op:

@@ -145,6 +145,10 @@ def _register_builtin_gates():
 
 _register_builtin_gates()
 # Add a relative module name here. Its module body can call register_triton_gate.
-_EXTRA_PLUGIN_MODULES: Tuple[str, ...] = ()
+_EXTRA_PLUGIN_MODULES: Tuple[str, ...] = (
+    ".triton_gates_controlled",
+    ".triton_gates_fixed",
+    ".triton_gates_euler",
+)
 for _module in _EXTRA_PLUGIN_MODULES:
     import_module(_module, __package__)

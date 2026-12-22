@@ -51,23 +51,9 @@ def cu2_matrix(params):
         torch.Tensor: The computed unitary matrix.
 
     """
-    phi = params[:, 0].unsqueeze(dim=-1).type(C_DTYPE)
-    lam = params[:, 1].unsqueeze(dim=-1).type(C_DTYPE)
-
-    matrix = (
-        torch.tensor(
-            [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0]],
-            dtype=C_DTYPE,
-            device=params.device,
-        )
-        .unsqueeze(0)
-        .repeat(phi.shape[0], 1, 1)
-    )
-
-    matrix[:, 2, 3] = -torch.exp(1j * lam)
-    matrix[:, 3, 2] = torch.exp(1j * phi)
-    matrix[:, 3, 3] = torch.exp(1j * (phi + lam))
-
+    # Controlled U2 must preserve the 1/sqrt(2) factor on the target block.
+    matrix = torch.eye(4, dtype=C_DTYPE, device=params.device).repeat(len(params), 1, 1)
+    matrix[:, 2:, 2:] = u2_matrix(params)
     return matrix.squeeze(0)
 
 
@@ -109,7 +95,7 @@ def u2(
 
     """
     name = "u2"
-    mat = mat_dict[name]
+    mat = _u2_mat_dict[name]
     gate_wrapper(
         name=name,
         mat=mat,
@@ -156,7 +142,7 @@ def cu2(
 
     """
     name = "cu2"
-    mat = mat_dict[name]
+    mat = _u2_mat_dict[name]
     gate_wrapper(
         name=name,
         mat=mat,
