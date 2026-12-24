@@ -10,12 +10,14 @@ import torch
 from ..backend_config import activate_config, resolve_triton_config
 from ..device.devices import _PendingStateDevice
 from ..functional.gate_wrapper import _build_gate_matrix, gate_wrapper
-from ..functional import memory_opt
+from ..functional import fusion_opt, memory_opt
+from ..functional.structured import has_local_qft, qft_steps
 from .communication import Link, Sum, replicate
 from .product import prepare
 from .operations import (
-    CONTROLLED_TARGETS, DIAGONAL, MULTIX, ControlBlock, ControlledX, Diagonal, IndexSwap,
-    controlled, density_reset, streamed_matrix,
+    CONTROLLED_TARGETS, DIAGONAL, MULTIX, ControlBlock, IndexSwap,
+    controlled, density_reset, local_control_block, local_controlled_x, local_diagonal,
+    streamed_matrix,
 )
 
 
@@ -72,20 +74,17 @@ class _Local(_PendingStateDevice):
         memory_opt.enqueue_or_apply_fused(
             self, mode, "_shard_action", action, (), params, inverse, config=cfg)
 
+    def local_gate(self, name, wires, params, inverse, method, cfg):
+        # A rank-dependent gate remains a fusion boundary on every rank.
+        self._drain_fusion()
+        memory_opt.apply_local_gate(self, name, wires, params, inverse, method, cfg)
+
 
 def _qft(gate, device):
     # Exact positive-exponent QFT with the original big-endian wire ordering.
     from ..functional import mat_dict
-    ops = []
-    for i, w in enumerate(gate.wires):
-        ops.append(Gate("hadamard", mat_dict["hadamard"], "bmm", (w,), None, False))
-        for j in range(i + 1, len(gate.wires)):
-            phase = torch.tensor(math.pi / (1 << (j - i)), device=device)
-            ops.append(Gate("cu1", mat_dict["cu1"], "bmm", (gate.wires[j], w), phase, False))
-    for i in range(len(gate.wires) // 2):
-        pair = (gate.wires[i], gate.wires[-1 - i])
-        ops.append(Gate("swap", mat_dict["swap"], "bmm", pair, None, False))
-    return [replace(op, inverse=True) for op in reversed(ops)] if gate.inverse else ops
+    for name, wires, params in qft_steps(gate.wires, device, gate.inverse):
+        yield Gate(name, mat_dict[name], gate.method, wires, params, gate.inverse)
 
 
 def _density_gates(gate, n):
@@ -99,8 +98,8 @@ def _density_gates(gate, n):
         yield replace(gate, wires=bra, inverse=not gate.inverse)
     else:
         mat = gate.matrix()
-        yield Gate("qubitunitaryfast", mat, "bmm", gate.wires, None, False)
-        yield Gate("qubitunitaryfast", mat.conj(), "bmm", bra, None, False)
+        yield Gate("qubitunitaryfast", mat, gate.method, gate.wires, None, False)
+        yield Gate("qubitunitaryfast", mat.conj(), gate.method, bra, None, False)
 
 
 class Shards:
@@ -116,6 +115,7 @@ class Shards:
         self.order = list(range(self.n))
         self.swaps = []
         self.queue = []
+        self._pending_plan = None
         self.cfg = None
         self.grad_mode = None
         self._initial = None
@@ -130,34 +130,80 @@ class Shards:
 
     def clear(self):
         self._initial = None
+        self._pending_plan = None
         self.queue.clear()
         self.swaps.clear()
         self.order[:] = range(self.n)
         self.cfg = None
 
-    def enqueue(self, name, mat, method, wires, params, inverse):
-        q = self.owner()
-        cfg = resolve_triton_config(q)
-        mode = (torch.is_grad_enabled(), torch.is_inference_mode_enabled())
-        if self.queue and (cfg != self.cfg or self.grad_mode != mode):
-            self.execute()
+    def single_direct(self, cfg):
+        """Only an unsharded pure state can bypass the segment queue."""
+        return (not self.k and not self.density and not cfg.sp_product_init
+                and not cfg.sp_reorder and not cfg.effective_fusion
+                and cfg.memory_mode == "none" and not self.owner().__dict__.get("_tq_checkpoint_block"))
+
+    def validate(self, name, wires, method):
+        n = self.n // 2 if self.density else self.n
         if name == "globalphase":
             wires = ()
-        if (len(set(wires)) != len(wires) or
-                any(not isinstance(w, Integral) or not 0 <= w < q.n_wires for w in wires)):
-            raise ValueError(f"Expected distinct logical wires in [0, {q.n_wires}), got {wires}")
         if method not in ("bmm", "einsum"):
             raise ValueError(f"Unknown distributed computation method {method}")
+        if len(wires) == 1 and type(wires[0]) is int and 0 <= wires[0] < n:
+            return (wires[0],)
+        if (len(set(wires)) != len(wires) or
+                any(not isinstance(w, Integral) or not 0 <= w < n for w in wires)):
+            raise ValueError(f"Expected distinct logical wires in [0, {n}), got {wires}")
+        return tuple(map(int, wires))
+
+    def enqueue(self, name, mat, method, wires, params, inverse, cfg=None):
+        """All multi-rank layouts share one queue and gradient reduction per segment."""
+        q = self.owner()
+        cfg = resolve_triton_config(q) if cfg is None else cfg
+        mode = (torch.is_grad_enabled(), torch.is_inference_mode_enabled())
+        if self.queue and (self._pending_plan is not None or
+                           (cfg is not self.cfg and cfg != self.cfg) or self.grad_mode != mode):
+            self.execute()
+        wires = self.validate(name, wires, method)
         self.cfg = cfg
         self.grad_mode = mode
-        self.queue.append(Gate(name, mat, method, tuple(map(int, wires)), params, inverse))
+        self.queue.append(Gate(name, mat, method, wires, params, inverse))
         q._tq_pending_flush = self
+
+    def enqueue_plan(self, plan, params, cfg):
+        """Bind one pure-state segment on a fresh device. Execution stays deferred."""
+        if self.density or self.queue or self.swaps:
+            raise ValueError("A shard plan requires a fresh pure-state device")
+        if len(params) != len(plan.ops):
+            raise ValueError("Expected one parameter entry per gate, including None")
+        if not plan.ops:
+            return
+        self.cfg = cfg
+        self.grad_mode = (torch.is_grad_enabled(), torch.is_inference_mode_enabled())
+        self.queue.extend(plan.ops)
+        self._pending_plan = (plan, params)
+        self.owner()._tq_pending_flush = self
 
     def __call__(self):
         # Public state access always presents a contiguous canonical rank shard.
         self.execute(canonical=True)
 
-    def _expand(self, device):
+    def _keep_qft(self, op, product, state):
+        # Preserve the old primitive gates where they might affect fusion,
+        # prefix folding, reordering, or a layout decision earlier in the queue.
+        if self.density or self.cfg.effective_fusion:
+            return False
+        if product or (len(self.queue) > 1 and self.cfg.sp_reorder):
+            return False
+        if self.k:
+            rank_wires = set(self.order[:self.k])
+            segment = (op,) if self.cfg.sp_layout == "restore" else self.queue
+            if any(not rank_wires.isdisjoint(g.wires) for g in segment):
+                return False
+        wires = tuple(self.order.index(w) - self.k for w in op.wires)
+        return has_local_qft(state, wires, op.inverse, op.method, self.cfg)
+
+    def _expand(self, state, product):
+        device = state.device
         args = (p for op in self.queue for p in (op.params, op.mat))
         replacements = replicate(args, device)
         for op in self.queue:
@@ -166,7 +212,8 @@ class Shards:
                 p = p.to(device)
             m = replacements.get(id(op.mat), op.mat)
             op = replace(op, params=p, mat=m)
-            for g in (_qft(op, device) if op.name == "qft" else (op,)):
+            decompose = op.name == "qft" and not self._keep_qft(op, product, state)
+            for g in (_qft(op, device) if decompose else (op,)):
                 if self.density:
                     yield from _density_gates(g, self.n // 2)
                 else:
@@ -205,38 +252,51 @@ class Shards:
             if restore and self.swaps:
                 # A previous dynamic/lookahead segment can leave a live layout.
                 self._restore(local)
-            ops = list(self._expand(raw.device))
-            if product:
-                ops = prepare(ops, local, self.link)
+            replayed = False
+            if self._pending_plan is not None:
+                plan, params = self._pending_plan
+                replayed = plan.replay(self, local, params, product)
+            if not replayed:
+                ops = list(self._expand(raw, product))
+                if product:
+                    ops = prepare(ops, local, self.link)
+                self.link.reordered_gates += self._walk(local, ops)
             self._initial = None
-            if self.cfg.sp_reorder:
-                ordered = self._schedule(ops)
-                self.link.reordered_gates += sum(a is not b for a, b in zip(ops, ordered))
-                ops = ordered
-            future = None
-            if self.k and self.cfg.sp_layout == "lookahead":
-                future = defaultdict(deque)
-                for i, op in enumerate(ops):
-                    if op.name not in DIAGONAL:
-                        for w in op.wires:
-                            future[w].append(i)
-            for op in ops:
-                if future is not None and op.name not in DIAGONAL:
-                    for w in op.wires:
-                        future[w].popleft()
-                self._dispatch(local, op, future)
-                if restore and self.swaps:
-                    self._restore(local)
             if canonical:
                 self._restore(local)
             values = local.adjoint_readout(readout) if readout is not None else None
             state = local.states
             q._buffers[q._tq_buffer_name] = state
             self.queue.clear()
+            self._pending_plan = None
             q._tq_pending_flush = self if self.swaps else None
         if readout is None:
             return state
         return readout(state) if values is None else values
+
+    def _walk(self, local, ops):
+        """Share ordering and future-use decisions with the layout planner."""
+        reordered = 0
+        if self.cfg.sp_reorder:
+            ordered = self._schedule(ops)
+            reordered = sum(a is not b for a, b in zip(ops, ordered))
+            ops = ordered
+        future = None
+        if self.k and self.cfg.sp_layout == "lookahead":
+            future = defaultdict(deque)
+            for i, op in enumerate(ops):
+                if op.name not in DIAGONAL:
+                    for w in op.wires:
+                        future[w].append(i)
+        restore = self.cfg.sp_layout == "restore"
+        for op in ops:
+            if future is not None and op.name not in DIAGONAL:
+                for w in op.wires:
+                    future[w].popleft()
+            self._dispatch(local, op, future)
+            if restore and self.swaps:
+                self._restore(local)
+        return reordered
 
     def _schedule(self, ops):
         """Group independent one-wire gates, preserving each wire's gate order.
@@ -290,9 +350,20 @@ class Shards:
     def _dispatch(self, local, op, future):
         pos = tuple(self.order.index(w) for w in op.wires)
         remote = any(w < self.k for w in pos)
+        if op.name == "qft":
+            # A distributed transform was already expanded into primitive gates.
+            assert not remote
+            wires = tuple(w - self.k for w in pos)
+            local.local_gate(op.name, wires, None, op.inverse, op.method, self.cfg)
+            return
         if op.name in DIAGONAL and (remote or op.name in ("globalphase", "multirz")):
-            action = Diagonal(op.name, op.mat, pos, self.k, self.link.rank)
-            local.boundary(action, self.cfg, op.params, op.inverse)
+            name, wires, params = local_diagonal(op.name, pos, op.params, self.link)
+            # Matrix-defined phases take a conjugate transpose for inverse.
+            # The scalar phase kernel changes the exponent sign itself.
+            if (name == "globalphase" and op.inverse and params.is_complex()
+                    and op.name not in ("globalphase", "multirz")):
+                params = params.conj()
+            local.local_gate(name, wires, params, op.inverse, op.method, self.cfg)
             return
         if op.name == "_controlled":
             count = op.mat
@@ -303,10 +374,8 @@ class Shards:
                 op.name in ("cnot", "toffoli", "c3x", "c4x") and remote)):
             self._localize(local, op.wires[-1:], future)
             pos = tuple(self.order.index(w) for w in op.wires)
-            on = int(op.name != "multixcnot")
-            active = all(self.link.bit(w) == on for w in pos[:-1] if w < self.k)
-            controls = tuple(w - self.k + 1 for w in pos[:-1] if w >= self.k)
-            local.boundary(ControlledX(controls, pos[-1] - self.k + 1, active, on), self.cfg)
+            name, wires = local_controlled_x(op.name, pos, self.link)
+            local.local_gate(name, wires, None, op.inverse, op.method, self.cfg)
             return
         targets = CONTROLLED_TARGETS.get(op.name)
         if remote and targets and self.local >= targets:
@@ -316,8 +385,17 @@ class Shards:
             pos = tuple(self.order.index(w) for w in op.wires)
             remote = any(w < self.k for w in pos)
             if remote:
-                block = ControlBlock(op.name, op.mat, pos, self.k, self.link.rank)
                 wires = [w - self.k for w in pos if w >= self.k]
+                mapped = local_control_block(op.name, pos, op.params, self.link)
+                if mapped is not None:
+                    # The old projected block was never fusible. Preserve its
+                    # dependency set even if this rank only executes identity.
+                    fusion_opt.flush_for_wires(local, wires, op.method)
+                    name, targets, params = mapped
+                    memory_opt.apply_local_gate(local, name, targets, params,
+                                                op.inverse, op.method, self.cfg)
+                    return
+                block = ControlBlock(op.name, op.mat, pos, self.k, self.link.rank)
                 gate_wrapper("_control_block", block, op.method, local, wires,
                              op.params, n_wires=len(wires), inverse=op.inverse)
                 return

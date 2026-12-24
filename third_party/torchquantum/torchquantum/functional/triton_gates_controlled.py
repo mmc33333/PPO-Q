@@ -66,6 +66,14 @@ def _eligible(tensor, is_density, wires, params):
     return check(tensor, wires)
 
 
+def _prepare_state_gate(name, bits):
+    def run(state, params, inverse):
+        # CY is its own inverse.
+        return _ApplyCY.apply(state, bits, 0)
+
+    return run
+
+
 def triton_apply_cy(state, wires, inverse=False):
     """Apply CY or its identical inverse to a statevector."""
     wires = tier2._wires(wires, tier2._n_qubit(state), 2)

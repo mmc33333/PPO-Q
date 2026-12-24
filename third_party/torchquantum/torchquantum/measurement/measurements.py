@@ -299,9 +299,9 @@ def expval_joint_analytical(
     )
 
 
-def _should_use_triton_expval_all_z(qdev, wires, observables):
+def _should_use_triton_expval_all_z(qdev, wires, observables, config=None):
     return (
-        resolve_triton_config(qdev).uses_specialized_gates
+        (config or resolve_triton_config(qdev)).uses_specialized_gates
         and can_use_triton_expval_all_z(qdev.states)
         and qdev.states.ndim == qdev.n_wires + 1
         and 0 < len(wires) == len(observables)
@@ -320,10 +320,20 @@ def expval(
         wires = [wires]
         observables = [observables]
 
-    if getattr(qdev, "_sp", None) is not None:
-        from ..distributed.readout import expval as sharded_expval
-        return sharded_expval(qdev, wires, observables)
-    if _should_use_triton_expval_all_z(qdev, wires, observables):
+    sp = getattr(qdev, "_sp", None)
+    if sp is not None:
+        if len(wires) != len(observables):
+            raise ValueError("Need one observable per wire")
+        cfg = resolve_triton_config(qdev)
+        # A pending segment can still own an adjoint readout after a scope
+        # change. Only an eager, complete state uses the ordinary readout.
+        if sp.queue or not sp.single_direct(cfg) or not len(wires):
+            from ..distributed.readout import expval as sharded_expval
+            return sharded_expval(qdev, wires, observables)
+        use_triton = _should_use_triton_expval_all_z(qdev, wires, observables, cfg)
+    else:
+        use_triton = _should_use_triton_expval_all_z(qdev, wires, observables)
+    if use_triton:
         all_z = triton_expval_all_z(qdev.states)
         if list(wires) == list(range(qdev.n_wires)):
             return all_z
@@ -347,7 +357,7 @@ def expval(
             probs = state_mag
         else:
             probs = state_mag.sum(list(reduction_dims))
-        res = probs.mv(observable.eigvals.real.to(probs.device))
+        res = probs.mv(observable.eigvals.real.to(probs))
         expectations.append(res)
 
     return torch.stack(expectations, dim=-1)

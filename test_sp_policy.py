@@ -77,7 +77,6 @@ def compare(c, label, ops, *, external=False, density=False, **cfg):
     if external:
         x = x.to(c.device).requires_grad_()
         q.set_states(x)
-    enqueue(q, ops, p)
     order = []
     dispatch = q._sp._dispatch
 
@@ -86,6 +85,8 @@ def compare(c, label, ops, *, external=False, density=False, **cfg):
         return dispatch(local, op, future)
 
     with patch.object(q._sp, "_dispatch", record):
+        enqueue(q, ops, p)
+        assert not order and len(q._sp.queue) == len(ops), (label, cfg)
         z = tq.MeasureAll(tq.PauliZ)(q)
     link = q._sp.link
     # Count the forward pass only. Canonical state access and the backward
@@ -163,6 +164,7 @@ def check_policy(c):
     assert q._sp.link.product_gates == 9 and q._sp.link.layout_swaps == 2
     assert q._sp.order == [0, 1, 2] and not q._sp.swaps
     for cfg in (dict(sp_layout="dynamic" if c.rank else "restore"),
+                dict(sp_layout="dynamic" if c.rank else "lookahead"),
                 dict(sp_reorder=bool(c.rank)), dict(sp_product_init=bool(c.rank)), {}):
         q = tq.QuantumDevice(3, bsz=2, distributed=True, device=c.device, **cfg)
         enqueue(q, PREFIX + [BARRIER], p)

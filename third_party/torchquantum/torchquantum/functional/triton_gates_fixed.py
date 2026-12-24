@@ -75,18 +75,22 @@ if triton is not None:
             _store_pair(out, i, j, valid, _mix(x, active, sign, OP, SCALE))
 
 
-def _fixed(state, bits, op, n, inverse):
+def _fixed_layout(op, bits):
+    if op in ("c3x", "c4x"):
+        return sum(1 << bit for bit in bits[:-1]), bits[-1]
+    # For symmetric swaps insert the higher bit in _pair_indices for adjacent reads.
+    if op in ("iswap", "sswap") and bits[0] > bits[1]:
+        return bits[::-1]
+    return bits
+
+
+def _fixed(state, layout, op, n, inverse):
     state = _packed(state)
     out = torch.empty_like(state)
     if op in ("c3x", "c4x"):
-        controls = sum(1 << bit for bit in bits[:-1])
-        tier2._launch(_mcx_kernel, state, out, 1, (), (controls, bits[-1], n), DENSITY=bool(n))
+        tier2._launch(_mcx_kernel, state, out, 1, (), (*layout, n), DENSITY=bool(n))
     else:
-        # These swaps are symmetric. Insert the higher bit in _pair_indices
-        # so neighboring threads read adjacent amplitudes on distant wires.
-        if op in ("iswap", "sswap") and bits[0] > bits[1]:
-            bits = bits[::-1]
-        args = (*bits, n, -1.0 if inverse else 1.0)
+        args = (*layout, n, -1.0 if inverse else 1.0)
         tier2._launch(_fixed_pair_kernel, state, out, 4 if n else 2, (), args,
                       OP=op, DENSITY=bool(n), SCALE=INV_SQRT2)
     return out
@@ -94,14 +98,14 @@ def _fixed(state, bits, op, n, inverse):
 
 class _ApplyFixed(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, state, bits, op, n, inverse):
-        ctx.bits, ctx.op, ctx.n, ctx.inverse = bits, op, n, inverse
-        return _fixed(state, bits, op, n, inverse)
+    def forward(ctx, state, layout, op, n, inverse):
+        ctx.layout, ctx.op, ctx.n, ctx.inverse = layout, op, n, inverse
+        return _fixed(state, layout, op, n, inverse)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        dx = _fixed(grad, ctx.bits, ctx.op, ctx.n, not ctx.inverse)
+        dx = _fixed(grad, ctx.layout, ctx.op, ctx.n, not ctx.inverse)
         return dx, None, None, None, None
 
 
@@ -110,13 +114,24 @@ def _eligible(tensor, is_density, wires, params):
     return check(tensor, wires)
 
 
+def _prepare_state_gate(name, bits):
+    layout = _fixed_layout(name, bits)
+
+    def run(state, params, inverse):
+        return _ApplyFixed.apply(state, layout, name, 0, inverse)
+
+    return run
+
+
 def _register(name, arity, aliases=()):
     def apply(state, wires, params, inverse):
-        return _ApplyFixed.apply(state, tier2._bits(state, wires), name, 0, inverse)
+        layout = _fixed_layout(name, tier2._bits(state, wires))
+        return _ApplyFixed.apply(state, layout, name, 0, inverse)
 
     def apply_density(rho, wires, params, inverse):
         n = (rho.ndim - 1) // 2
-        return _ApplyFixed.apply(rho, tier2._bits(rho, wires), name, n, inverse)
+        layout = _fixed_layout(name, tier2._bits(rho, wires))
+        return _ApplyFixed.apply(rho, layout, name, n, inverse)
 
     register_triton_gate(name, aliases=aliases, arity=arity, requires_params=False,
                          check_eligible=_eligible, apply_state=apply, apply_density=apply_density)

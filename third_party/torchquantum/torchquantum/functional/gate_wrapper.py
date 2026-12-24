@@ -8,7 +8,10 @@ from ..util.utils import pauli_eigs, diag
 from torchpack.utils.logging import logger
 from torchquantum.util import normalize_statevector
 from ..backend_config import activate_config, resolve_fallback_complex_backend, resolve_triton_config
-from .triton_gate_registry import try_apply_registered_triton_gate
+from .structured import MatrixFree
+# This module checks Triton availability before dispatch. Keep the public
+# registry entry point usable independently (including for CPU plugins).
+from .triton_gate_registry import _apply_available_gate as try_apply_registered_triton_gate
 from . import triton_tier2_gates as tier2
 from . import triton_tier3_fusion as tier3
 from .triton_3q_bmm import (
@@ -471,6 +474,8 @@ def _apply_gate_direct_tensor(tensor, is_density, name, mat, method, wires, para
             if result is not None:
                 return result
 
+        if isinstance(mat, MatrixFree):
+            return mat.apply(tensor, name, wires, params, inverse, method)
         matrix = _build_gate_matrix(name, mat, params, n_wires, inverse)
         assert np.log2(matrix.shape[-1]) == len(wires)
         if method == "einsum":
@@ -528,6 +533,12 @@ def gate_wrapper(
         wires = []
 
     if q_device.record_op:
+        # A fixed circuit records parameter *slots* before any quantum work.
+        # Keep the public history format and the normal hot path unchanged.
+        if hasattr(q_device.record_op, "capture_gate"):
+            q_device.record_op.capture_gate(name, mat, method, wires, params, inverse,
+                                            n_wires, static)
+            return
         q_device.op_history.append(
             {
                 "name": name,  # type: ignore
@@ -553,24 +564,49 @@ def gate_wrapper(
         )
         return
 
-    if getattr(q_device, "_sp", None) is not None:
-        q_device._sp.enqueue(name, mat, method, wires, params, inverse)
-        return
-
-    from . import fusion_opt, memory_opt
-
     cfg = resolve_triton_config(q_device)
-    if fusion_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse, config=cfg):
+    sp = getattr(q_device, "_sp", None)
+    if sp is not None:
+        if not sp.single_direct(cfg):
+            sp.enqueue(name, mat, method, wires, params, inverse, cfg=cfg)
+            return
+        # One rank owns all axes. A public read first drains any older segment
+        # queued under a different configuration. Keep SP's validation and
+        # matrix-free fallbacks, even when specialized kernels are disabled.
+        wires = sp.validate(name, wires, method)
+        state = q_device.states
+        if name == "_controlled":
+            from ..distributed.operations import controlled
+            with activate_config(cfg):
+                result = controlled(state, params.to(state), wires[:-mat], wires[-mat:], sp.link)
+        else:
+            if params is not None:
+                params = params.to(state.device)
+            if name in ("globalphase", "multirz", "multicnot", "multixcnot", "qft"):
+                mat = MatrixFree()
+            result = _apply_gate_direct_tensor(state, False, name, mat, method, wires,
+                                               params, len(wires), inverse, config=cfg)
+        q_device._set_raw_states(result)
         return
-    if memory_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse, config=cfg):
-        return
+
+    # A scope change can leave a fusion queue from the preceding config.
+    # Let the scheduler drain it before taking the eager path.
+    if cfg.effective_fusion or q_device.__dict__.get("_tq_fusion_buf") is not None:
+        from . import fusion_opt
+        if fusion_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse, config=cfg):
+            return
+    if cfg.memory_mode != "none" or q_device.__dict__.get("_tq_checkpoint_block"):
+        from . import memory_opt
+        if memory_opt.try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, inverse, config=cfg):
+            return
     is_density = q_device.device_name == "noisedevice" or hasattr(q_device, "_get_raw_densities")
-    if is_density and method == "einsum" and memory_opt._device_mode(q_device, cfg) == "none":
+    if is_density and method == "einsum" and cfg.memory_mode == "none" and not q_device.__dict__.get("_tq_checkpoint_block"):
         # Milestone 2 validated the matrix but skipped this contraction.
         method = None
     if q_device.__dict__.get("_tq_fusion_buf") is not None:
         # The scheduler has drained every dependency of this gate. Rotations on
         # disjoint wires can still pair with later gates across this boundary.
+        from . import memory_opt
         memory_opt.apply_after_pending_memory(q_device, name, mat, method, wires, params,
                                               n_wires, inverse, config=cfg)
         return

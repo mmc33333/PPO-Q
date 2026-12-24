@@ -233,7 +233,18 @@ def try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, invers
             q_device.__dict__["_tq_fusion_buf"] = None
         return True
     if buf is not None:
-        buf.barrier(wires)
-        if not buf.pending_1q:
-            q_device.__dict__["_tq_fusion_buf"] = None
+        flush_for_wires(q_device, wires, method)
     return False
+
+
+def flush_for_wires(q_device, wires, method):
+    """Apply the same barrier as an ineligible gate on these wires."""
+    buf = q_device._tq_fusion_buf
+    if buf is None:
+        return
+    if method != "bmm" or isinstance(buf, _SmallTapeBuffer):
+        q_device.flush_pending()
+        return
+    buf.barrier(wires)
+    if not buf.pending_1q:
+        q_device.__dict__["_tq_fusion_buf"] = None

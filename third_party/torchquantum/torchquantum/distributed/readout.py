@@ -138,14 +138,14 @@ def joint(q, observable):
         return Sum.apply((probs * (1 - 2 * parity)).sum(1), True)
     # Reduce the current layout, including the signs of rank bits. There is
     # no need to restore the original ordering or allocate an integer per basis state.
-    value = sp.execute().abs().square()
+    value = (q.states if not sp.k else sp.execute()).abs().square()
     for w in reversed(sp.order[sp.k:]):
         a, b = value.unbind(-1)
         value = a + b if obs[w] == "I" else a - b
     for i, w in enumerate(sp.order[:sp.k]):
         if obs[w] != "I" and sp.link.bit(i):
             value = -value
-    return Sum.apply(value, True)
+    return Sum.apply(value, True) if sp.k else value
 
 
 @torch.no_grad()
@@ -159,8 +159,11 @@ def measure(q, shots):
         probs = q.get_states_1d().abs().square()
         start = link.rank * probs.size(1)
     mass = probs.sum(1).contiguous()
-    parts = [torch.empty_like(mass) for _ in range(link.size)]
-    dist.all_gather(parts, mass)
+    if link.size > 1:
+        parts = [torch.empty_like(mass) for _ in range(link.size)]
+        dist.all_gather(parts, mass)
+    else:
+        parts = [mass]
     owners = torch.empty((q.bsz, shots), device=mass.device, dtype=torch.long)
     # Each rank consumes one seed, independent of its conditional shot count.
     seed = int(torch.randint(1 << 30, (1,), device="cpu"))
@@ -168,7 +171,8 @@ def measure(q, shots):
     if link.rank == 0:
         owners.copy_(torch.multinomial(torch.stack(parts, 1).cpu(), shots, replacement=True,
                                       generator=torch.Generator().manual_seed(seed)))
-    dist.broadcast(owners, src=0)
+    if link.size > 1:
+        dist.broadcast(owners, src=0)
     draws = torch.zeros_like(owners)
     for i in range(q.bsz):
         mine = owners[i] == link.rank
@@ -178,7 +182,8 @@ def measure(q, shots):
             cdf = probs[i].cumsum(0)
             r = torch.rand(count, device=mass.device, generator=generator) * cdf[-1]
             draws[i, mine] = torch.searchsorted(cdf, r, right=True).clamp_max(len(cdf) - 1) + start
-    dist.all_reduce(draws)
+    if link.size > 1:
+        dist.all_reduce(draws)
     result = []
     for row in draws.cpu().tolist():
         hist = Counter(row)

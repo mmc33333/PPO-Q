@@ -153,6 +153,8 @@ if triton is not None:
 
 # (number of angles, index of first phase, index of last phase) in forward order.
 _LAYOUT = {"u2": (2, 1, 0), "u3": (3, 2, 1), "rot": (3, 0, 2)}
+_OPS = {"u2": "u2", "u3": "u3", "rot": "rot", "cu2": "u2", "cu3": "u3", "crot": "rot"}
+_PARAM_WIDTHS = {name: _LAYOUT[op][0] for name, op in _OPS.items()}
 
 
 def _angles(params, state, width):
@@ -203,15 +205,22 @@ class _ApplyEuler(torch.autograd.Function):
         return dx, dp, None, None, None, None
 
 
-def _register(name, op, arity, aliases=()):
-    width = _LAYOUT[op][0]
+def _prepare_state_gate(name, bits):
+    """Bind the Euler layout and local bits, packing the current angles on every call."""
+    op, width = _OPS[name], _PARAM_WIDTHS[name]
+
+    def run(state, params, inverse):
+        return _ApplyEuler.apply(state, _angles(params, state, width), bits, op, 0, inverse)
+
+    return run
+
+
+def _register(name, arity, aliases=()):
+    op, width = _OPS[name], _PARAM_WIDTHS[name]
 
     def eligible(tensor, density, wires, params):
         check = tier2.can_use_triton_tier2_density if density else tier2.can_use_triton_tier2_state
-        return (check(tensor, wires) and isinstance(params, torch.Tensor)
-                and params.device.type in ("cpu", "cuda") and params.layout == torch.strided
-                and not params.is_nested and not params.is_complex() and not params.is_quantized
-                and params.shape in ((width,), (1, width), (width, 1), (tensor.shape[0], width)))
+        return check(tensor, wires) and tier2.can_use_triton_tier2_angles(params, tensor, width)
 
     def apply(state, wires, params, inverse):
         return _ApplyEuler.apply(state, _angles(params, state, width), tier2._bits(state, wires),
@@ -233,9 +242,9 @@ def _register(name, op, arity, aliases=()):
                          bwd_direct=backward)
 
 
-_register("u2", "u2", 1)
-_register("u3", "u3", 1, ("u",))
-_register("rot", "rot", 1)
-_register("cu2", "u2", 2)
-_register("cu3", "u3", 2)
-_register("crot", "rot", 2)
+_register("u2", 1)
+_register("u3", 1, ("u",))
+_register("rot", 1)
+_register("cu2", 2)
+_register("cu3", 2)
+_register("crot", 2)

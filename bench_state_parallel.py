@@ -97,6 +97,7 @@ def benchmark(rt, args, n, batch, mode, grad, links):
     layer = PQCLayer(n, args.blocks, triton_level=args.level, fusion=args.fusion,
                      max_fusion_gates=tq.backend_config._UNSET if limit is None else limit,
                      memory_mode=mode, distributed=world > 1 or args.one_shard,
+                     circuit_cache=getattr(args, "circuit_cache", False),
                      sp_product_init=getattr(args, "sp_product_init", None),
                      sp_reorder=getattr(args, "sp_reorder", None),
                      sp_layout=getattr(args, "sp_layout", None))
@@ -107,6 +108,8 @@ def benchmark(rt, args, n, batch, mode, grad, links):
                     sp_product_init=requested["sp_product_init"], sp_reorder=requested["sp_reorder"],
                     sp_layout=requested["sp_layout"], max_fusion_gates=requested["max_fusion_gates"],
                     local_wires=width, warmup=args.warmup, repeats=args.repeats, seed=42, **config)
+    if layer.circuit_cache:
+        settings["circuit_cache"] = True
     if cuda:
         free, _ = torch.cuda.mem_get_info(device)
         minimum = min(item.item() for item in rt.gather(torch.tensor([free // (2**20)], device=device)))
@@ -132,6 +135,8 @@ def benchmark(rt, args, n, batch, mode, grad, links):
             call()
         for _ in range(args.warmup - 1):
             call()
+    if layer.circuit_cache:
+        settings["warmup_circuit_cache_info"] = dict(layer.circuit_cache_info())
     rt.synchronize()
     rt.barrier()
     links.clear()
@@ -169,6 +174,8 @@ def benchmark(rt, args, n, batch, mode, grad, links):
                   reserved_mib=worst[-3], sent_mib=worst[-2], exchanges=worst[-1],
                   state_dtype=str(tq.macro.C_DTYPE), measurement_dtype=str(y.dtype),
                   gradient_dtype=str(gradients.dtype) if grad else None)
+    if layer.circuit_cache:
+        result["circuit_cache_info"] = layer.circuit_cache_info()
     if rt.primary:
         result.update(z=y.cpu().tolist(), gradients=gradients.cpu().tolist() if grad else None)
     if rt.primary and args.blocks == 1 and n >= 3:

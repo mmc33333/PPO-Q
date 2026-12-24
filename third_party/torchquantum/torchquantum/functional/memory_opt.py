@@ -8,6 +8,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from ..backend_config import activate_config, resolve_triton_config
+from .structured import MatrixFree
 from .triton_gate_registry import try_registered_bwd_direct
 from . import triton_tier2_gates as tier2
 from .gate_wrapper import (
@@ -136,14 +137,13 @@ def _parameter_vjp(op, psi, param, lam, need_lam, config):
             ry.requires_grad, rz.requires_grad,
         )
         return dx, (dy, dz)
-    fused_matrix = _should_use_triton(psi, op.wires)
     if config.uses_specialized_gates and is_triton_available():
         direct = try_registered_bwd_direct(op.name, psi, param, lam, op.wires, op.inverse, need_lam)
         if direct is not None:
             return direct
 
     p = param.detach().requires_grad_()
-    if fused_matrix and op.mat is not None:
+    if op.mat is not None and not isinstance(op.mat, MatrixFree) and _should_use_triton(psi, op.wires):
         with torch.enable_grad():
             mat = _build_gate_matrix(op.name, op.mat, p, op.n_wires, op.inverse).to(psi)
         dx, dm = triton_unitary_bwd_direct(psi, mat, lam, op.wires, need_lam, True)
@@ -299,6 +299,26 @@ def try_enqueue_gate(q_device, name, mat, method, wires, params, n_wires, invers
     config = config or resolve_triton_config(q_device)
     return _enqueue(q_device, _device_mode(q_device, config), name, mat, method, wires,
                     params, n_wires, inverse, config)
+
+
+def apply_local_gate(q_device, name, wires, params, inverse, method, config):
+    """Execute a planned local gate after the caller has drained fusion.
+
+    Preserve the name for specialized forward and adjoint kernels. A local
+    shard is a state vector, including when executing a ket or bra separately.
+    """
+    from . import mat_dict
+
+    if name == "_fixed_phase":
+        mat, params = MatrixFree(params), None
+    elif name in ("i", "globalphase", "multirz", "multicnot", "multixcnot", "qft"):
+        mat = MatrixFree()
+    else:
+        mat = mat_dict[name]
+    mode = _device_mode(q_device, config)
+    if mode != "none" and _enqueue(q_device, mode, name, mat, method, wires, params, len(wires), inverse, config):
+        return
+    apply_after_pending_memory(q_device, name, mat, method, wires, params, len(wires), inverse, config)
 
 
 def enqueue_or_apply_fused(q_device, mode, name, mat, wires, params=None, inverse=False, config=None):

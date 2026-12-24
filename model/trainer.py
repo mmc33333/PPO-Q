@@ -44,6 +44,7 @@ class PPO:
                                 ini_method=args.ini_method).to(self.device)
         self.critic = Critic(args.state_dim, [64, 64], nn.Tanh).to(self.device)
         self.state_parallel = getattr(args, "state_parallel", False)
+        self.actor.pqc_layer.circuit_cache = getattr(args, "circuit_cache", False)
         policy = {name: getattr(args, name, None) for name in ("sp_product_init", "sp_reorder", "sp_layout")}
         if any(value is not None for value in policy.values()):
             self.actor.pqc_layer.set_triton_config(**policy)
@@ -395,6 +396,9 @@ def trainer(args, runtime=None, *, output_dir=".", measure=nullcontext, warmup=0
                        warmup=warmup, elapsed_s=elapsed, steps_per_s=(steps - warmup * args.batch_size) / elapsed,
                        peak_memory_mib=[item[1].item() for item in timings],
                        **agent.actor.pqc_layer.execution_config(device))
+        if agent.actor.pqc_layer.circuit_cache:
+            # Per-rank lifetime counters include sampling, optimization and warmup.
+            summary.update(circuit_cache=True, circuit_cache_info=agent.actor.pqc_layer.circuit_cache_info())
         if sp:
             summary.update(state_parallel_size=runtime.world_size,
                            n_wires=agent.actor.pqc_layer.n_wires, data_parallel_size=1)

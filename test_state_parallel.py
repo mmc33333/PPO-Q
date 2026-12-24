@@ -70,6 +70,7 @@ class Checks:
         self.counts = Counter()
         self.cases = []
         self.policy_cases = []
+        self.local_cases = []
 
     def check(self, label, x, ref, tol=1e-5):
         x = x.detach().cpu()
@@ -713,6 +714,18 @@ class Checks:
         else:
             self.print("SKIP policy suite requires two ranks")
 
+    def local_gates(self, batch=None):
+        if self.world != 2:
+            self.print("SKIP local gate routing suite requires two ranks")
+            return
+        from test_sp_local import check_local
+        check_local(self, batch=batch)
+
+    def local_boundaries(self):
+        if self.world == 2:
+            from test_sp_local_extra import check_boundaries
+            check_boundaries(self)
+
     def precision_check(self):
         import torchquantum as tq
         q = tq.QuantumDevice(5, bsz=2, device=self.device, distributed=True, memory_mode="adjoint")
@@ -730,11 +743,14 @@ class Checks:
 
     def finish(self):
         values = torch.tensor([self.worst[key] for key in sorted(self.worst)], device=self.device)
-        dist.all_reduce(values, op=dist.ReduceOp.MAX)
+        if self.world > 1:
+            dist.all_reduce(values, op=dist.ReduceOp.MAX)
         out = dict(world=self.world, device=str(self.device), precision=self.precision, counts=self.counts, names=self.cases,
                    max_errors=dict(zip(sorted(self.worst), values.tolist())))
         if self.policy_cases:
             out["policy_cases"] = self.policy_cases
+        if self.local_cases:
+            out["local_cases"] = self.local_cases
         if self.rank == 0:
             print("PASS", json.dumps(out, sort_keys=True), flush=True)
             if self.args.json:
@@ -745,7 +761,10 @@ def run(device, args):
     torch.manual_seed(123)
     checks = Checks(device, args)
     for name in args.suites:
-        getattr(checks, name)()
+        if name in ("permutations", "phases", "controls"):
+            checks.local_gates(name)
+        else:
+            getattr(checks, name)()
     checks.finish()
 
 
@@ -764,6 +783,7 @@ def main():
     parser.add_argument("--suites", nargs="+", default=[
         "gates", "operator_registry", "circuits", "extras", "controlled", "density", "density_gates",
         "readouts", "product", "edge", "modules", "reuse", "boundaries", "wide", "precision_check", "ppo", "policy",
+        "local_gates", "local_boundaries",
     ])
     parser.add_argument("--json")
     parser.add_argument("--verbose", action="store_true")

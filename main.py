@@ -3,7 +3,9 @@ import argparse
 
 
 def add_sp_options(parser):
-    """Shared by training and the single-state benchmark. Omission inherits TorchQuantum settings."""
+    """Shared circuit options. Omitted SP policies inherit TorchQuantum settings."""
+    parser.add_argument("--circuit-cache", action=argparse.BooleanOptionalAction, default=False,
+                        help="Reuse fixed PQC execution plans across batches, with or without SP (default off)")
     parser.add_argument("--sp-product-init", action=argparse.BooleanOptionalAction,
                         help="Batch eligible separable initial gates under SP (default off)")
     parser.add_argument("--sp-reorder", action=argparse.BooleanOptionalAction,
@@ -37,6 +39,7 @@ def main():
         args.max_train_steps = cli.max_train_steps
     args.fused_adam = cli.fused_adam
     args.state_parallel = cli.state_parallel
+    args.circuit_cache = cli.circuit_cache
     args.sp_product_init = cli.sp_product_init
     args.sp_reorder = cli.sp_reorder
     args.sp_layout = cli.sp_layout

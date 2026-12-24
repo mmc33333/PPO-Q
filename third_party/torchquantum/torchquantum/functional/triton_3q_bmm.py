@@ -161,6 +161,17 @@ class _ApplyReversible3Q(torch.autograd.Function):
         return grad_state, None, None
 
 
+def _prepare_state_gate(name, bits):
+    # The permutation kernel consumes both the gate order and insertion order.
+    layout = (*bits, *sorted(bits))
+    is_ccx = name == "toffoli"
+
+    def run(state, params, inverse):
+        return _ApplyReversible3Q.apply(state, layout, is_ccx)
+
+    return run
+
+
 def triton_apply_reversible_3q(
     state: torch.Tensor, wires: Sequence[int], op: str
 ) -> torch.Tensor:

@@ -108,6 +108,120 @@ Use `distributed=True` on a TorchQuantum device or a `PQCLayer` to split
 `triton_level`, `fusion`, `max_fusion_gates` and `memory_mode`. The existing
 configuration precedence is unchanged.
 
+#### Local execution of a shard
+
+The sharding scheduler resolves rank bits before it selects a local gate.
+For example, when the first wire selects the rank, `CRY(0, 1, theta)`
+becomes `RY(theta)` on rank 1 and `RY(0 * theta)` on rank 0. Both ranks
+retain the parameter in the backward pass. The original fusion boundary
+still applies, including on the inactive rank.
+
+Local gates use the same dispatcher and memory settings as ordinary gates.
+Level 2 prefers a registered kernel for eligible BMM calls. Levels 0 and 1
+keep the existing PyTorch and generic matrix settings. Some operations,
+including multi-controlled X, MultiRZ and global phase, have a matrix-free
+PyTorch fallback. An eligible local QFT can use the butterfly kernel.
+Rank-spanning QFTs and segments that require primitive gates for planning
+still use H, controlled phase and SWAP. Exact projected blocks preserve
+the relative phases of CU, RCCX, RC3X and C3SX.
+
+Run `python test_state_parallel.py --workers 2 --suites local_gates local_boundaries`
+for CPU checks. To verify actual specialized kernel dispatch on two devices,
+run `torchrun --standalone --nproc-per-node=2 test_state_parallel.py --suites local_gates local_boundaries --json sp.json`
+and inspect `local_cases[].hits_by_rank`.
+
+#### Reusing local gate plans
+
+Ordinary devices and local state shards share a per-process cache of up to
+512 plans for eligible level-2 pure-state gates. Each plan binds an execution
+function to the gate name, local wire count and **ordered local wires**. A
+layout change that moves a gate to different wires selects a different plan.
+Registering, replacing or removing a gate invalidates existing plans.
+
+All 61 built-in gate names support these plans on eligible local pure states.
+Aliases use the canonical name. Single-angle and multi-angle gates keep their
+original shape checks for shared and per-example inputs. The plan stores no
+angle values. Local QFTs retain the specified wire order and butterfly stages.
+Sharding may first map a gate to a different local operation or decompose it.
+
+The dispatcher checks the current state, angles and backend at execution.
+Plans hold no state, parameter, gradient or device tensors. Density matrices,
+custom plugins and gates without a plan keep their existing adapters.
+The configuration resolver shares up to 128 immutable snapshots by effective
+value, including live environment defaults. Queued gates retain their own
+configuration for replay. No new flag or change to fusion boundaries is needed.
+
+Run `python -m unittest -v test_gate_plan test_gate_plan_full test_config_epoch` for cache and
+configuration checks. The numerical replay tests require a Triton device.
+
+#### Reusing a complete PQC circuit
+
+Pass `circuit_cache=True` to `model.models.PQCLayer`, or use the optional
+`--circuit-cache` flag in training and the state-parallel benchmark. The
+default is off. The flag works independently of the Triton level, fusion,
+memory mode and SP policies. Existing checkpoints keep their original keys.
+
+```bash
+python main.py CartPole --circuit-cache --output-dir runs/cached
+torchrun --standalone --nproc-per-node=2 main.py CartPole --state-parallel \
+    --circuit-cache --max-train-steps 512 --output-dir runs/cached-sp
+python bench_state_parallel.py --cases 4x64 --circuit-cache --jsonl cached.jsonl
+```
+
+Each fixed simulated PQC layer owns up to eight recent plans. The first
+forward captures the logical gate sequence and parameter slots. Later calls
+bind the current gate weights and recompute both input encoders, including
+their trainable scales. They skip the original gate modules. SP submits the
+segment once and reuses the separable prefix grouping, ordering and exchange
+instructions when compatible. The actual gates, state transfers, measurement,
+rank agreement and gradient reductions still run. Each call has a fresh
+quantum device and autograd graph. No tensors are stored in the circuit plan.
+
+The key separates batch size, device, dtype, rank and group size, grad and
+inference modes, effective execution settings, registry version, circuit
+structure and parameter sharing. Eligible local fusion runs can reuse their
+packing and grouping instructions with `memory_mode="none"`. Other runs
+use the existing local dispatcher, including checkpoint and adjoint replay.
+Unsupported SP routes such as QFT decomposition use the original scheduler.
+An incompatible module, child hook, noise model or custom gate can trigger
+ordinary execution. The Quafu route is outside automatic capture.
+
+Use `layer.circuit_cache_info()` to inspect hits, misses, fallbacks and
+current capacity usage. SP and fusion counters describe the subplans still
+resident in this process. Training summaries and benchmark JSON include
+these counters when enabled. Call `layer.clear_circuit_cache()` to reset
+plans and statistics, or set `layer.circuit_cache = False` to bypass them.
+As with eager SP, every rank must run the same circuit with the same settings.
+
+For other fixed pure-state circuits, the lower-level
+`torchquantum.circuit_cache.CircuitCache` accepts an explicit, gate-only
+callback. Keep the cache on a long-lived owner, supply a fresh device each
+time and change the immutable structure key when the circuit changes.
+Compute data-dependent angles before capture. Only pass tensors listed in
+the slot tuple to parameterized gates. Keep measurements, resets, side
+effects, conditional logic, configuration changes and state reads outside
+the callback. An unsupported gate returns control to the caller for eager
+execution. This API does not trace arbitrary Python control flow.
+
+```python
+from torchquantum.circuit_cache import CircuitCache
+
+cache = CircuitCache()
+
+def fixed_pair(qdev, angle):
+    def emit():
+        qdev.ry(0, angle)
+        qdev.cnot([0, 1])
+
+    if not cache.run(qdev, (angle,), emit, structure="ry-cnot"):
+        emit()
+    return qdev.get_states_1d()
+```
+
+Run `python test_circuit_cache.py --workers 1` and repeat with `--workers 2`
+for CPU checks. On accelerators run `python test_circuit_cache.py` and
+`torchrun --standalone --nproc-per-node=2 test_circuit_cache.py`.
+
 #### Control the sharding scheduler
 
 Set the following options on a device, a quantum module, or through
@@ -127,6 +241,28 @@ each gate. `dynamic` uses the same slot rule and keeps the new layout.
 the future by a non-diagonal gate. It works with reordering disabled.
 Reading the full state in logical order can add swaps. Measuring Z on a pure
 state can use the current layout directly.
+
+| Process group | Execution |
+|---|---|
+| One rank, pure state, product initialization, reordering and effective fusion off, `memory_mode="none"`, outside a checkpoint block | Gates run immediately via the ordinary local path. Standard expectation values also use local readout. |
+| One rank with other settings, including density matrices | Shards collects gates and executes the segment on demand. |
+| Multiple ranks, all three layouts | Shards always queues gates, even with every optional optimization off. |
+
+The Triton level and layout policy are independent of this choice. A measurement
+or public state read executes pending gates. Submitting a gate under different
+execution settings or gradient mode first drains the previous segment. Each
+rank must issue the same operations, settings, reads and backward calls in order.
+
+Multi-rank execution checks agreement before dispatch and shares repeated
+parameter tensors within a segment. Backward sums parameter contributions
+once per device and dtype per segment, including zero contributions from
+inactive controls. Input shard gradients stay local. Replicated full inputs,
+measurement and layout restoration may require separate communication.
+
+Run `python test_sp_direct.py --workers 2` for CPU checks, or
+`torchrun --standalone --nproc-per-node=2 test_sp_direct.py` on two accelerators.
+For a single rank, compare `python bench_state_parallel.py --cases 4x64 --no-fusion --modes none`
+with the same command plus `--one-shard`.
 
 For an original-order control, explicitly disable both SP transformations
 and local fusion, and use ordinary autograd. For example, after initializing

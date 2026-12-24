@@ -413,6 +413,7 @@ class PQCLayer(tq.QuantumModule):
         quantum_device="Dongling",
         *, triton_level=None, fusion=None, max_fusion_gates=tq.backend_config._UNSET, memory_mode=None,
         distributed=False, sp_product_init=None, sp_reorder=None, sp_layout=None,
+        circuit_cache=False,
     ) -> None:
         super().__init__(triton_level=triton_level, fusion=fusion,
                          max_fusion_gates=max_fusion_gates, memory_mode=memory_mode,
@@ -421,6 +422,8 @@ class PQCLayer(tq.QuantumModule):
         self.n_blocks = n_blocks
         self.H_layer = H2All(n_wires)
         self.distributed = distributed
+        self.circuit_cache = circuit_cache
+        self._circuit_plans = None
         self.vqc_blocks = tq.QuantumModuleList()
         self.dqc_blocks = tq.QuantumModuleList()
         self.use_quafu = use_quafu
@@ -455,17 +458,107 @@ class PQCLayer(tq.QuantumModule):
         return dict(requested_config=requested, effective_config=effective,
                     config_env={key: os.environ[key] for key in env if key in os.environ})
 
+    def _plans(self):
+        if self._circuit_plans is None:
+            from torchquantum.circuit_cache import CircuitCache
+            self._circuit_plans = CircuitCache()
+        return self._circuit_plans
+
+    def circuit_cache_info(self):
+        return self._plans().info()
+
+    def clear_circuit_cache(self):
+        self._circuit_plans = None
+
+    def _gates(self, q_dev, x, columns=None):
+        self.H_layer(q_dev)
+        for vqc_block, dqc_block in zip(self.vqc_blocks, self.dqc_blocks):
+            vqc_block(q_dev)
+            if columns is None:
+                dqc_block(q_dev, x)
+            else:
+                # Capture uses the same gates with already bound encoder angles.
+                for encoder in (dqc_block.encoder1, dqc_block.encoder2):
+                    for op, p in zip(encoder.func_list, next(columns)):
+                        func_name_dict[op["func"]](q_dev, wires=op["wires"], params=p)
+        self.vqc_blocks[-1](q_dev)
+
+    def _run_cached(self, q_dev, x):
+        """Bind the fixed PQC structure to current parameters and fresh data angles."""
+        cache = self._plans()
+        hooks = torch.nn.modules.module
+        if (type(self) is not PQCLayer or self.static_mode or self.use_quafu or x.ndim != 2
+                or hooks._global_forward_hooks or hooks._global_forward_pre_hooks
+                or hooks._global_backward_hooks or getattr(hooks, "_global_backward_pre_hooks", None)
+                or x.size(1) != self.n_wires or self.n_wires < 2
+                or len(self.vqc_blocks) != len(self.dqc_blocks) + 1
+                or type(self.H_layer) is not H2All or type(self.measure) is not tq.MeasureAll
+                or self.measure.obs is not tq.PauliZ):
+            return cache.bypass()
+        # A captured run skips child modules. Preserve custom forward logic,
+        # hooks, noise, and nested configuration by using the normal path.
+        for module in self.modules():
+            if module is self:
+                continue
+            d = module.__dict__
+            if (d.get("_tq_triton_overrides") or d.get("noise_model_tq") is not None
+                    or d.get("static_mode") or d.get("clifford_quantization")
+                    or d.get("_forward_hooks") or d.get("_forward_pre_hooks")
+                    or d.get("_backward_hooks") or d.get("_backward_pre_hooks")
+                    or "forward" in d):
+                return cache.bypass()
+
+        layers = [(self.H_layer, H2All, tq.Hadamard)]
+        shape = []
+        for block in self.vqc_blocks:
+            if type(block) is not RzRyVariationalLayer:
+                return cache.bypass()
+            if type(block.with_entangle) is not bool:
+                return cache.bypass()
+            shape.append(block.with_entangle)
+            layers.extend(((block.rz_layer, RZ2All, tq.RZ), (block.ry_layer, RY2All, tq.RY)))
+            if block.with_entangle:
+                layers.append((block.cz_layer, CZ2All, tq.CZ))
+        slots = []
+        for group, cls, gate in layers:
+            if (type(group) is not cls or group.n_wires != self.n_wires
+                    or (cls is not CZ2All and len(group.ops_all) != self.n_wires)):
+                return cache.bypass()
+            shape.append(len(group.ops_all))
+            for op in group.ops_all:
+                if (type(op) is not gate or "func" in op.__dict__ or type(op.inverse) is not bool
+                        or op.n_wires not in (None, 2 if gate is tq.CZ else 1)):
+                    return cache.bypass()
+                shape.append(op.inverse)
+                if gate in (tq.RZ, tq.RY):
+                    p = op._parameters.get("params")
+                    if p is None or p.shape != (1, 1):
+                        return cache.bypass()
+                    slots.append(p)
+        columns = []
+        for block in self.dqc_blocks:
+            if type(block) is not RyRzScaleEncoder:
+                return cache.bypass()
+            for encoder, route in ((block.encoder1, "ry"), (block.encoder2, "rz")):
+                if (type(encoder) is not ScaleEncoder or encoder.route != route
+                        or encoder.n_wires != self.n_wires or encoder.func_list != encoder._gen_func_list()
+                        or "_get_scaled_input" in encoder.__dict__):
+                    return cache.bypass()
+                # Both x and n_lamda can change every call. Keep the differentiable
+                # scaling and split on the caller's graph, never in the stored plan.
+                angles = encoder._get_scaled_input(x).split(1, dim=1)
+                columns.append(angles)
+                slots.extend(angles)
+        return cache.run(q_dev, slots, lambda: self._gates(q_dev, x, iter(columns)),
+                         structure=tuple(shape))
+
     def _forward(self, x):
         bsz = x.shape[0]
         q_dev = tq.QuantumDevice(n_wires=self.n_wires, device=x.device, bsz=bsz,
                                  distributed=self.distributed)
-        self.H_layer(q_dev)
-        for vqc_block, dqc_block in zip(self.vqc_blocks, self.dqc_blocks):
-            vqc_block(q_dev)
-            dqc_block(q_dev, x)
-        self.vqc_blocks[-1](q_dev)
-        x = self.measure(q_dev)
-        return x
+        if not self.circuit_cache or not self._run_cached(q_dev, x):
+            self._gates(q_dev, x)
+        return self.measure(q_dev)
 
     def forward(self, x):
         if self.use_quafu:

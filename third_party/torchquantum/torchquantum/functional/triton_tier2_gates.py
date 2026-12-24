@@ -384,14 +384,15 @@ _FIXED_KIND = {"pauliz": 0, "s": 1, "sdg": 2, "t": 3, "tdg": 4,
                "cz": 5, "cs": 6, "csdg": 7, "ccz": 8}
 _PARAM_KIND = {"rz": 0, "phaseshift": 1, "u1": 1, "rzz": 2,
                "crz": 3, "cu1": 4, "cphase": 4}
+_BINARY_SHAPES = tuple((2,) * n for n in range(31))
 
 
 def _supports_state(state):
-    return (
-        isinstance(state, torch.Tensor) and state.is_cuda and state.dtype == torch.complex64
-        and state.layout == torch.strided and not state.is_nested and 2 <= state.ndim <= 31
-        and state.shape[0] <= 65535 and all(s == 2 for s in state.shape[1:])
-    )
+    if (not isinstance(state, torch.Tensor) or not state.is_cuda or state.dtype != torch.complex64
+            or state.layout != torch.strided or state.is_nested or not 2 <= state.ndim <= 31):
+        return False
+    shape = state.shape
+    return shape[0] <= 65535 and shape[1:] == _BINARY_SHAPES[len(shape) - 1]
 
 
 def _wires(wires, n_qubit, arity=None):
@@ -455,11 +456,27 @@ def can_use_triton_tier2_angle(theta, state) -> bool:
     )
 
 
+def can_use_triton_tier2_angles(params, state, width):
+    """Check live angle inputs against an already validated state."""
+    if width == 1:
+        return can_use_triton_tier2_angle(params, state)
+    return (
+        isinstance(params, torch.Tensor) and params.device.type in ("cpu", "cuda")
+        and params.layout == torch.strided and not params.is_nested
+        and not params.is_complex() and not params.is_quantized
+        and params.shape in ((width,), (1, width), (width, 1), (state.shape[0], width))
+    )
+
+
 def _angle(theta, state):
-    # Keep conversion outside the custom Function so PyTorch restores shape,
-    # dtype, device and any broadcast/view gradient on the original parameter.
     if not can_use_triton_tier2_angle(theta, state):
         raise ValueError("expected a real scalar or angle tensor of shape (1,), (1,1), (B,) or (B,1)")
+    return _pack_angle(theta, state)
+
+
+def _pack_angle(theta, state):
+    # Keep conversion outside the custom Function so PyTorch restores shape,
+    # dtype, device and any broadcast/view gradient on the original parameter.
     return _packed(theta.reshape(-1).to(device=state.device, dtype=torch.float32))
 
 
@@ -848,6 +865,26 @@ def triton_apply_param_diag(state, theta, wires, op, inverse=False):
 
 def triton_apply_param_diag_density(density, theta, wires, op, inverse=False):
     return _param_gate(density, theta, wires, op, _gate_arity(op, PARAM_DIAG_ARITY), inverse, True)
+
+
+def _prepare_state_gate(name, bits):
+    """Bind validated pure-state bit positions. The registry checks each live angle."""
+    if name in ("cnot", "swap") or name in FIXED_1Q_ARITY or name in FIXED_DIAG_ARITY:
+        def fixed(state, params, inverse):
+            return _ApplyFixed.apply(state, bits, name, inverse)
+
+        return fixed
+
+    if name in ROT_2Q_ARITY or name in PARAM_DIAG_ARITY:
+        # Match _param_gate's two bit arguments, including one-wire diagonals.
+        bits = bits + (0,) * (2 - len(bits))
+    elif name not in ("rx", "ry"):
+        raise ValueError(f"unsupported tier 2 gate: {name}")
+
+    def rotation(state, params, inverse):
+        return _ApplyAngle.apply(state, _pack_angle(params, state), bits, name, inverse)
+
+    return rotation
 
 
 __all__ = [

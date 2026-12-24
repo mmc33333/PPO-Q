@@ -28,6 +28,30 @@ CONTROLLED_TARGETS = {
     "crx": 1, "cry": 1, "crot": 1, "cu": 1, "cu2": 1, "cu3": 1, "cswap": 2,
 }
 
+# Exactly one control and no relative phase outside the active block.
+# CU (extra gamma), RCCX, RC3X and C3SX keep the exact block projection.
+_LOCAL_TARGETS = {
+    "cy": "pauliy", "chadamard": "hadamard", "csx": "sx", "cswap": "swap",
+    "crx": "rx", "cry": "ry", "crot": "rot", "cu2": "u2", "cu3": "u3",
+}
+
+
+def local_control_block(name, positions, params, link):
+    """Reduce a fixed single control, preserving one tape entry on each rank."""
+    target = _LOCAL_TARGETS.get(name)
+    if target is None:
+        return None
+    wires = tuple(w - link.k for w in positions[1:])
+    if link.bit(positions[0]):
+        return target, wires, params
+    if params is None:
+        return "i", wires[:1], None
+    # Keep an autograd edge for the shared parameter on inactive ranks.
+    # U2(0, 0) is not identity. Use a zero rotation for that block.
+    if name == "cu2":
+        return "rz", wires, params.reshape(-1, 2)[:, :1] * 0
+    return target, wires, params * 0
+
 
 @dataclass(frozen=True)
 class ControlBlock:
@@ -61,71 +85,64 @@ class IndexSwap:
         return self.link.swap(state, self.mask, self.axis)
 
 
-@dataclass(frozen=True)
-class ControlledX:
-    """Apply multi-controlled X without building a 4**arity matrix."""
-    controls: tuple
-    target: int
-    enabled: bool
-    on: int
-
-    def __call__(self, state, params, inverse):
-        if not self.enabled:
-            return state.view_as(state)
-        idx = tuple(self.on if i in self.controls else slice(None)
-                    for i in range(state.ndim))
-        target = self.target - sum(c < self.target for c in self.controls)
-        out = state.clone()
-        out[idx] = state[idx].flip((target,))
-        return out
+def local_controlled_x(name, positions, link):
+    """Resolve rank controls after the target has been made local."""
+    on = int(name != "multixcnot")
+    if any(link.bit(w) != on for w in positions[:-1] if w < link.k):
+        # Keep checkpoint and adjoint segment lengths aligned across ranks.
+        return "i", (positions[-1] - link.k,)
+    wires = tuple(w - link.k for w in positions if w >= link.k)
+    if len(wires) == 1:
+        return "paulix", wires
+    if name not in MULTIX:
+        name = ("cnot", "toffoli", "c3x", "c4x")[len(wires) - 2]
+    return name, wires
 
 
-@dataclass(frozen=True)
-class Diagonal:
-    name: str
-    mat: object
-    positions: tuple
-    k: int
-    rank: int
+# When every operand is fixed, preserve the exact phase (in particular -1
+# and +/-i) instead of approximating it with a floating-point rotation.
+_FIXED_PHASE = {
+    "pauliz": -1+0j, "cz": -1+0j, "ccz": -1+0j,
+    "s": 1j, "cs": 1j, "sdg": -1j, "csdg": -1j,
+    "t": (1+1j) * (2 ** -0.5), "tdg": (1-1j) * (2 ** -0.5),
+}
 
-    def __call__(self, state, params, inverse):
-        loc = [w - self.k + 1 for w in self.positions if w >= self.k]
-        if self.name == "globalphase":
-            phase = params.reshape(-1).to(state)
-            return _batch_scalar(state, torch.exp((-1j if inverse else 1j) * phase))
-        if self.name == "multirz":
-            # A parity tensor only spans the local operands, never a dense matrix.
-            sign = 1
-            for w in self.positions:
-                if w < self.k and self.rank & (1 << (self.k - 1 - w)):
-                    sign = -sign
-            z = torch.tensor([1., -1.], device=state.device)
-            for axis in loc:
-                shape = [1] * state.ndim
-                shape[axis] = 2
-                sign = sign * z.view(shape)
-            theta = params.reshape(-1, *([1] * (state.ndim - 1))).to(state)
-            return state * torch.exp((0.5j if inverse else -0.5j) * theta * sign)
-        if self.name in ("cz", "ccz"):
-            if any(w < self.k and not (self.rank & (1 << (self.k-1-w)))
-                   for w in self.positions):
-                return state.view_as(state)
-            if not loc:
-                return -state
-            out = state.clone()
-            idx = tuple(1 if i in loc else slice(None) for i in range(state.ndim))
-            out[idx].neg_()
-            return out
-        mat = _build_gate_matrix(self.name, self.mat, params, len(self.positions), inverse)
-        diag = mat.to(state).diagonal(dim1=-2, dim2=-1)
-        data = diag.reshape(-1, *([2] * len(self.positions)))
-        data = data[(slice(None), *_indices(self.positions, self.rank, self.k))]
-        shape = [1] * state.ndim
-        shape[0] = -1
-        for axis in loc:
-            shape[axis] = 2
-        dims = [0] + [1 + loc.index(axis) for axis in sorted(loc)]
-        return state * data.permute(dims).reshape(shape)
+
+def local_diagonal(name, positions, params, link):
+    """Restrict a diagonal gate to fixed rank bits, leaving inversion to the backend."""
+    if name == "globalphase":
+        return name, (), params
+    wires = tuple(w - link.k for w in positions if w >= link.k)
+    bits = tuple(link.bit(w) for w in positions if w < link.k)
+    if name in ("rz", "rzz", "multirz"):
+        # Each rank bit set to one contributes a factor -1 to the Z product.
+        theta = params
+        if sum(bits) % 2:
+            # RZ/RZZ use conjugate diagonal entries. MultiRZ instead
+            # multiplies its (possibly complex) angle by an integer parity.
+            theta = -1.0 * (params if name == "multirz" else params.conj())
+        if not wires:
+            return "globalphase", (), -0.5 * theta
+        return ("multirz" if name == "multirz" else "rz"), wires, theta
+    if name == "crz":
+        control, target = positions
+        # Multiplication by zero retains the gradient edge on inactive ranks.
+        theta = params * 0 if control < link.k and not link.bit(control) else params
+        if target >= link.k:
+            return "rz", wires, theta
+        theta = 0.5 * theta.conj() if link.bit(target) else -0.5 * theta
+        return ("phaseshift" if wires else "globalphase"), wires, theta
+    if name in ("phaseshift", "u1", "cu1"):
+        theta = params if all(bits) else params * 0
+        return ("phaseshift" if wires else "globalphase"), wires, theta
+    # The remaining fixed gates change only the all-ones basis amplitude.
+    if name == "i" or not all(bits):
+        return "i", (), None
+    if not wires:
+        return "_fixed_phase", (), _FIXED_PHASE[name]
+    if name in ("cs", "csdg"):
+        return name[1:], wires, None
+    return ("cz" if len(wires) == 2 else "pauliz"), wires, None
 
 
 def streamed_matrix(state, mat, positions, link, method):

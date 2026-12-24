@@ -1,7 +1,9 @@
 """Specialized gate adapters. Returning None delegates to the matrix backend."""
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import import_module
-from typing import Callable, List, Optional, Tuple
+from types import ModuleType
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -26,7 +28,56 @@ class TritonGateSpec:
     requires_params: Optional[bool] = None
 
 
+class _Preparation(NamedTuple):
+    """Static contract for a bundled state adapter and its optional public entry."""
+    spec: TritonGateSpec
+    prepare: Callable
+    width: int
+    module: ModuleType
+    kernel: Optional[str]
+    original: Optional[Callable]
+
+
 _gates = {}
+_registry_version = 0
+# Only the original built-ins have a known eligibility contract. A user
+# replacement with the same name must still run its own checks on every call.
+_preparable = {}
+
+
+def _bind_state_adapter(spec, module, kernel=None):
+    # Only one angle is needed by the base rotations and multi-wire phases.
+    widths = getattr(module, "_PARAM_WIDTHS", None)
+    width = widths[spec.name] if widths is not None else int(spec.requires_params)
+    original = getattr(module, kernel) if kernel else None
+    _preparable[spec.name] = _Preparation(
+        spec, module._prepare_state_gate, width, module, kernel, original)
+
+
+@lru_cache(maxsize=512)
+def _state_plan(version, name, n, wires):
+    """Bind only static local wire information, never tensors or device options."""
+    entry = _preparable[name]
+    try:
+        tier2._wires(wires, n, entry.spec.arity)
+    except (TypeError, ValueError):
+        return None
+    if not wires and name != "globalphase":
+        return None
+    if name == "i":
+        return lambda state, params, inverse: entry.spec.apply_state(state, wires, params, inverse)
+    return entry.prepare(name, tuple(n - 1 - w for w in wires))
+
+
+def _registry_changed():
+    global _registry_version
+    _registry_version += 1
+    _state_plan.cache_clear()
+
+
+def _remove(spec):
+    for key in (spec.name, *spec.aliases):
+        del _gates[key]
 
 
 def register_triton_gate(name, *, aliases=(), arity=None, apply_state=None, apply_density=None,
@@ -43,16 +94,18 @@ def register_triton_gate(name, *, aliases=(), arity=None, apply_state=None, appl
             raise ValueError(f"gate name {key!r} already registered by {existing.name!r}")
     spec = TritonGateSpec(name, aliases, arity, apply_state, apply_density, bwd_direct,
                           check_eligible, supports_inverse, requires_params)
-    unregister_triton_gate(name)
+    if name in _gates:
+        _remove(_gates[name])
     _gates.update(dict.fromkeys(keys, spec))
+    _registry_changed()
     return spec
 
 
 def unregister_triton_gate(name: str) -> None:
     spec = get_triton_gate_spec(name)
     if spec is not None:
-        for key in (spec.name, *spec.aliases):
-            del _gates[key]
+        _remove(spec)
+        _registry_changed()
 
 
 def get_triton_gate_spec(name: str) -> Optional[TritonGateSpec]:
@@ -70,13 +123,37 @@ def _eligible(spec, tensor, is_density, wires, params, inverse):
             and (spec.check_eligible is None or spec.check_eligible(tensor, is_density, wires, params)))
 
 
-def try_apply_registered_triton_gate(tensor, is_density, name, wires, params, inverse) -> Optional[torch.Tensor]:
-    spec = get_triton_gate_spec(name)
+def _apply_adapter(spec, tensor, is_density, wires, params, inverse):
     if spec and _eligible(spec, tensor, is_density, wires, params, inverse):
         fn = spec.apply_density if is_density else spec.apply_state
         if fn is not None:
             return fn(tensor, wires, params, inverse)
     return None
+
+
+def _apply_available_gate(tensor, is_density, name, wires, params, inverse):
+    """The caller has already selected tier 2 and checked Triton availability."""
+    spec = get_triton_gate_spec(name)
+    entry = _preparable.get(spec.name) if spec and not is_density else None
+    if entry and entry.spec is spec and type(wires) in (list, tuple):
+        # Honor runtime overrides of public kernel adapters. Restrict cache keys
+        # to plain ints: e.g. (False,) and (0.0,) would otherwise hit (0,).
+        if ((entry.kernel is None or getattr(entry.module, entry.kernel) is entry.original)
+                and len(wires) <= 30 and all(type(w) is int for w in wires)):
+            if spec.requires_params != (params is not None) or not tier2._supports_state(tensor):
+                return None
+            if entry.width and not tier2.can_use_triton_tier2_angles(params, tensor, entry.width):
+                return None
+            run = _state_plan(_registry_version, spec.name, tensor.ndim - 1, tuple(wires))
+            return None if run is None else run(tensor, params, inverse)
+    return _apply_adapter(spec, tensor, is_density, wires, params, inverse)
+
+
+def try_apply_registered_triton_gate(tensor, is_density, name, wires, params, inverse) -> Optional[torch.Tensor]:
+    if isinstance(tensor, torch.Tensor) and tensor.is_cuda and tier2.is_triton_available():
+        return _apply_available_gate(tensor, is_density, name, wires, params, inverse)
+    # Plugins can support CPU-only execution without a Triton runtime.
+    return _apply_adapter(get_triton_gate_spec(name), tensor, is_density, wires, params, inverse)
 
 
 def try_registered_bwd_direct(name, state_in, param, grad_out, wires, inverse, need_state_grad) -> Optional[Tuple]:
@@ -117,9 +194,10 @@ def _register_builtin(name, arity, family, aliases=()):
     def backward(state, param, grad, wires, inverse, need_state_grad):
         return tier2.triton_angle_bwd_direct(state, param, grad, wires, name, inverse, need_state_grad)
 
-    register_triton_gate(name, aliases=aliases, arity=arity, apply_state=adapter(""),
-                         apply_density=adapter("_density"), check_eligible=eligible,
-                         bwd_direct=backward if angle else None, requires_params=angle)
+    spec = register_triton_gate(name, aliases=aliases, arity=arity, apply_state=adapter(""),
+                                apply_density=adapter("_density"), check_eligible=eligible,
+                                bwd_direct=backward if angle else None, requires_params=angle)
+    _bind_state_adapter(spec, module, f"triton_apply_{family}")
 
 
 def _register_builtin_gates():
@@ -149,6 +227,20 @@ _EXTRA_PLUGIN_MODULES: Tuple[str, ...] = (
     ".triton_gates_controlled",
     ".triton_gates_fixed",
     ".triton_gates_euler",
+    ".triton_gates_sparse",
+    ".triton_gates_multi",
+    ".triton_gates_excitation",
+    ".triton_gates_qft",
 )
-for _module in _EXTRA_PLUGIN_MODULES:
-    import_module(_module, __package__)
+# Reloading this registry leaves the plugin modules in sys.modules. Replay
+# their initial declarations, never runtime overrides or previously bound plans.
+_core_names = frozenset(_gates)
+for _spec in globals().get("_plugin_defaults", ()):
+    register_triton_gate(**vars(_spec))
+_plugins = {__package__ + name: import_module(name, __package__) for name in _EXTRA_PLUGIN_MODULES}
+_plugin_defaults = tuple(spec for key, spec in _gates.items()
+                         if key == spec.name and key not in _core_names)
+for _spec in _plugin_defaults:
+    _plugin = _plugins.get(getattr(_spec.apply_state, "__module__", None))
+    if hasattr(_plugin, "_prepare_state_gate"):
+        _bind_state_adapter(_spec, _plugin, "triton_apply_cy" if _spec.name == "cy" else None)
