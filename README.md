@@ -2,11 +2,156 @@
 
 ## Setup
 
+### PPU quick start (Linux, single node)
+
+The PPU implementation lives on `my-dev`. For a ZIP download, select
+[`my-dev`](https://github.com/mmc33333/PPO-Q/tree/my-dev) first, extract the
+archive and skip the clone command. These examples run
+the simulator on PPU and require no quantum cloud account. Run commands
+from the repository root in a **login shell** with the vendor SDK loaded.
+
 ```bash
-# Ensure that the Python version is 3.10
-pip install --editable ./third_party/torchquantum
-pip install quarkstudio==7.0.5
-pip install gymnasium[box2d]==0.29.1
+git clone --branch my-dev --single-branch https://github.com/mmc33333/PPO-Q.git
+cd PPO-Q
+ppu-smi
+```
+
+**System prerequisites**
+
+The tested PPU-ZW810E image provides driver `1.3.2-d7f5a2`, HGGC 13.0,
+Python 3.12.3, PyTorch 2.9.0, torchvision 0.24.0 and Triton
+`3.5.0+ppu2.0.0.oe`. These are reference versions. Use a compatible PPU
+image or the matching runtime from your provider. PyTorch exposes PPU
+through `torch.cuda` and the multi-card PCCL backend through `nccl`.
+Keep the vendor builds of PyTorch, torchvision and Triton. Upstream GPU
+wheels can replace the PPU runtime.
+
+**Python dependencies**
+
+Create the environment with the Python interpreter from the PPU image.
+Check the inherited packages before installing the project dependencies.
+If the import fails, fix the base image or SDK environment first.
+The NumPy pin preserves the tested image's FlagGems requirement.
+
+```bash
+python -m venv --system-site-packages .venv
+source .venv/bin/activate
+python -c "import torch, torchvision, triton; print(torch.__version__, torchvision.__version__, triton.__version__)"
+python -m pip install "gymnasium==0.29.1" "numpy==1.26.4" scipy PyYAML tqdm \
+    tensorboard matplotlib opt-einsum "torchpack==0.3.1"
+```
+
+For all eight presets, add Box2D for `LunarLander`, `LunarLander(C)` and
+`BipedalWalker`. Install SWIG first. Building `box2d-py` from source also
+requires a C++ compiler and Python development headers.
+
+```bash
+python -m pip install "swig==4.*"
+python -m pip install "gymnasium[box2d]==0.29.1"
+```
+
+**Shell settings**
+
+Repeat this block in each new shell. The import path selects the bundled
+[TorchQuantum](third_party/torchquantum/torchquantum) with this fork's
+kernels and scheduler. Skip the general editable install below on PPU.
+
+```bash
+source .venv/bin/activate
+export PYTHONPATH="$PWD/third_party/torchquantum:$PWD"
+export PPOQ_DEVICE=cuda
+export TQ_COMPLEX_BACKEND=triton TQ_TRITON_TIER2=1
+export TQ_TRITON_FUSION=1 TQ_MEMORY_MODE=none
+export OMP_NUM_THREADS=1
+```
+
+### PPU environment check
+
+Replace the sample card IDs with cards allocated to you. Check load and
+free memory with `ppu-smi` first. Keep any scheduler restrictions in place.
+
+```bash
+# One PPU and CartPole
+CUDA_VISIBLE_DEVICES=0 python check_ppu.py
+
+# Optional checks for all presets and for communication between two PPUs
+CUDA_VISIBLE_DEVICES=0 python check_ppu.py --all-envs
+CUDA_VISIBLE_DEVICES=0,1 python -m torch.distributed.run --standalone --nproc-per-node=2 check_ppu.py
+```
+
+[check_ppu.py](check_ppu.py) verifies the imported checkout, takes one
+Gymnasium step, and checks a Triton RY kernel against its analytic output
+and gradient. It runs a four-qubit layer twice to verify forward, backward
+and circuit cache reuse. A multi-process launch also checks all-reduce and
+a sharded layer. The first run may take longer while Triton compiles.
+
+Look for `PASS: PPU and Triton` and exit code 0. A failure returns a
+nonzero code. `python check_ppu.py --cpu` checks dependencies, Gymnasium
+and the CPU layer only. The checker installs nothing and writes no weights.
+
+### PPU training
+
+All three examples use the same [CartPole preset](config/CartPole.yaml),
+seed and global budget. The commands run two rollouts of 256 environment
+steps each, with 20 PPO updates per rollout. Remove `--max-train-steps 512`
+for the full preset. Change the preset name to run another task, quoting
+names with parentheses such as `'LunarLander(C)'`.
+
+```bash
+# Single PPU
+CUDA_VISIBLE_DEVICES=0 python main.py CartPole \
+    --seed 42 --max-train-steps 512 --circuit-cache --output-dir bench_results/single
+
+# Two PPUs, data parallelism (DDP)
+CUDA_VISIBLE_DEVICES=0,1 python -m torch.distributed.run --standalone --nproc-per-node=2 \
+    main.py CartPole --seed 42 --max-train-steps 512 --circuit-cache --output-dir bench_results/ddp
+
+# Two PPUs, state parallelism (SP)
+CUDA_VISIBLE_DEVICES=0,1 python -m torch.distributed.run --standalone --nproc-per-node=2 \
+    main.py CartPole --state-parallel --sp-product-init --sp-reorder --sp-layout lookahead \
+    --seed 42 --max-train-steps 512 --circuit-cache --output-dir bench_results/sp
+```
+
+| Mode | Work per card | Constraints |
+| --- | --- | --- |
+| Single PPU | Full state, all samples | All eight presets with Box2D installed |
+| DDP | Full state per sample, different samples on each rank | Both `num_envs` and `mini_batch_size` must divide evenly across ranks. Disable running observation and reward normalization. |
+| SP | A slice of every state, identical samples on each rank | Use `--state-parallel` with 2, 4 or 8 ranks and at least one amplitude per rank. Rank zero runs the environments. |
+
+Use one process per allocated card. To scale the CartPole examples to
+four cards, change both `CUDA_VISIBLE_DEVICES=0,1,2,3` and
+`--nproc-per-node=4`. DDP and SP are alternative modes for the same
+group. Gate fusion and `--circuit-cache` are independent and off by default.
+The quick start enables both. Set `TQ_TRITON_FUSION=0` to disable fusion
+and omit `--circuit-cache` to disable circuit plan reuse.
+
+**Training outputs**
+
+Under each output directory, rank zero writes TensorBoard events to
+`runs/` and saves `PPO_actor.pt`, `PPO_critic.pt` and `training.json`
+under `weights/<run>/`. Check `steps=512`, `updates=40`, `world_size`,
+`effective_config` and `circuit_cache_info`. For two-card SP also check
+`state_parallel_size=2`. These short runs verify execution only.
+
+| Symptom | Check |
+| --- | --- |
+| Missing `libhggcrt1.so` | Start a login shell (`bash -l`), load the PPU SDK, then repeat the shell settings. |
+| Wrong TorchQuantum path | Run from this checkout and re-export `PYTHONPATH` before launching workers. |
+| No PPU, level 0 or Triton compilation failure | Check the card mask, PPU builds, backend settings and write access to the Triton cache. |
+| Box2D import or build error | Install SWIG and build tools before the Gymnasium extra. Rerun `--all-envs`. |
+| Multi-card check fails | Check PCCL, worker count and distinct physical card IDs. Each worker can report logical `cuda:0` after masking. |
+
+### General setup outside PPU
+
+The original Python 3.10 environment uses the full TorchQuantum dependency
+set. Quark Studio is optional for local simulation.
+
+```bash
+python -m pip install --editable ./third_party/torchquantum
+python -m pip install "swig==4.*"
+python -m pip install "gymnasium[box2d]==0.29.1" tensorboard PyYAML
+# Optional Quark integration
+python -m pip install quarkstudio==7.0.5
 ```
 
 ## Usage
@@ -42,9 +187,9 @@ CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 main.py CartPo
 Use `python -m torch.distributed.run` in place of `torchrun` to select the
 current Python environment. CUDA and PCCL-compatible PPU use the NCCL interface.
 `PPOQ_DEVICE=cpu` selects Gloo. The default remains CUDA when available,
-otherwise CPU. For the PPU fusion comparison set `TQ_COMPLEX_BACKEND=triton`,
-`TQ_TRITON_TIER2=1`, `TQ_TRITON_FUSION=1` and `TQ_MEMORY_MODE=none` for
-both runs. Fusion is optional and off by default.
+otherwise CPU. For a PPU gate fusion comparison, keep the same cards,
+seed, circuit cache and memory mode. Run once with `TQ_TRITON_FUSION=0`
+and once with `TQ_TRITON_FUSION=1` using the PPU shell settings above.
 
 The optional `--fused-adam` flag on `main.py` and `bench_distributed.py`
 selects PyTorch's fused Adam for both networks. It is independent of
